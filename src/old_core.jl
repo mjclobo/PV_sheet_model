@@ -1,0 +1,329 @@
+using FFTW
+using LinearAlgebra
+using Printf
+
+# =============================================================================
+# 1. Core Model Definition
+# =============================================================================
+mutable struct QGModel{T, C, P, IP, M}
+    nz::Int
+    n::Int
+    a::Float64
+    dt::Float64
+    clock::Float64
+    
+    # Grid arrays
+    k::T      # Shape: (N/2+1, 1, 1)
+    l::T      # Shape: (1, N, 1)
+    kh::T     # Shape: (N/2+1, N, 1)
+    x::T; y::T
+    dealias_mask::M # Shape: (N/2+1, N, 1)
+    
+    # Background state
+    f::Float64
+    N::Vector{Float64}
+    H::Vector{Float64}
+    u::Vector{Float64}
+    v::Vector{Float64}
+    qx::Vector{Float64}
+    qy::Vector{Float64}
+    
+    # Physics parameters
+    rdrag::Vector{Float64}
+    nu::Float64
+    diffexp::Float64
+    hypodiff::Vector{Float64}
+    diffusion_factor::T
+    diffusion_initialized::Bool
+    
+    # State and Operators (N/2+1, N, Nz)
+    q::C
+    L::Array{ComplexF64, 4}
+    L_inv::Array{ComplexF64, 4}
+    
+    # Pre-allocated spectral buffers (N/2+1, N, Nz)
+    qtmp::C; k1::C; k2::C; k3::C; k4::C
+    p::C; rhs_buf::C
+    Axp::C; Ayp::C; Bxp::C; Byp::C
+    
+    # Pre-allocated physical buffers (N, N, Nz)
+    u_phys::T; v_phys::T
+    Ax_phys::T; Ay_phys::T; Bx_phys::T; By_phys::T
+    
+    # FFT Plans
+    plan_f::P
+    plan_i::IP
+end
+
+# =============================================================================
+# 2. Initialization & Grid Setup
+# =============================================================================
+function FSS_Model(nz::Int, n::Int, a::Float64, dt::Float64, 
+                   f::Float64, N::Vector{Float64}, H::Vector{Float64}, 
+                   Sx::Vector{Float64}, Sy::Vector{Float64}, sx::Float64, sy::Float64)
+    # 1. Grid setup
+    k_vec = abs.(fftfreq(n, n/a * 2π)[1:div(n,2)+1])
+    l_vec = fftfreq(n, n/a * 2π)
+    
+    k = collect(reshape(k_vec, length(k_vec), 1, 1)) # (N/2+1, 1, 1)
+    l = collect(reshape(l_vec, 1, length(l_vec), 1)) # (1, N, 1)
+    kh = collect(@. sqrt(k^2 + l^2))                  # (N/2+1, N, 1)
+    
+    x = collect(reshape(range(0, a, length=n+1)[1:end-1], n, 1, 1))
+    y = collect(reshape(range(0, a, length=n+1)[1:end-1], 1, n, 1))
+
+    # 2/3 Dealiasing mask
+    k_max = (n / 3) * (2π / a)
+    l_max = (n / 3) * (2π / a)
+    dealias_mask = @. (abs(k) < k_max) & (abs(l) < l_max)
+
+    # 2. Background state setup
+    Ub = sum(Sx .* H[1:nz-1])
+    Vb = sum(Sy .* H[1:nz-1])
+    
+    u_bg = [Ub, Ub - Sx[1]*H[1], Ub - Sx[1]*H[1] - Sx[2]*H[2], 0.0]
+    v_bg = [Vb, Vb - Sy[1]*H[1], Vb - Sy[1]*H[1] - Sy[2]*H[2], 0.0]
+    
+    qx = [-f^2 * Sy[1] / N[1]^2,
+           f^2 * (Sy[1] / N[1]^2 - Sy[2] / N[2]^2),
+           f^2 * (Sy[2] / N[2]^2 - Sy[3] / N[3]^2),
+           f^2 * Sy[3] / N[3]^2 + f * sx]
+          
+    qy = [ f^2 * Sx[1] / N[1]^2,
+          -f^2 * (Sx[1] / N[1]^2 - Sx[2] / N[2]^2),
+          -f^2 * (Sx[2] / N[2]^2 - Sx[3] / N[3]^2),
+          -f^2 * Sx[3] / N[3]^2 + f * sy]
+
+    rdrag = zeros(Float64, nz)
+    nu = 0.0
+    diffexp = 16.0 
+    hypodiff = zeros(Float64, nz)
+    diffusion_factor = ones(Float64, div(n,2)+1, n, nz)
+
+    # 3. Pre-allocate spectral arrays
+    q = zeros(ComplexF64, div(n,2)+1, n, nz)
+    qtmp = similar(q); k1 = similar(q); k2 = similar(q); k3 = similar(q); k4 = similar(q)
+    p = similar(q); rhs_buf = similar(q)
+    Axp = similar(q); Ayp = similar(q); Bxp = similar(q); Byp = similar(q)
+    
+    # 4. Pre-allocate physical arrays
+    phys_dummy = zeros(Float64, n, n, nz)
+    u_phys = similar(phys_dummy); v_phys = similar(phys_dummy)
+    Ax_phys = similar(phys_dummy); Ay_phys = similar(phys_dummy)
+    Bx_phys = similar(phys_dummy); By_phys = similar(phys_dummy)
+    
+    plan_f = plan_rfft(phys_dummy, (1, 2), flags=FFTW.MEASURE)
+    plan_i = plan_irfft(q, n, (1, 2), flags=FFTW.MEASURE)
+    
+    # 5. Inversion Matrix Setup
+    L = build_L_matrix(kh, f, N, H, length(k_vec), length(l_vec))
+    L_inv = zeros(ComplexF64, length(k_vec), length(l_vec), nz, nz)
+    for i in 1:length(k_vec), j in 1:length(l_vec)
+        if kh[i, j, 1] > 0
+            L_inv[i, j, :, :] = inv(L[i, j, :, :])
+        end
+    end
+
+    return QGModel(nz, n, a, dt, 0.0, 
+                   k, l, kh, x, y, dealias_mask,
+                   f, N, H, u_bg, v_bg, qx, qy,
+                   rdrag, nu, diffexp, hypodiff, diffusion_factor, false,
+                   q, L, L_inv,
+                   qtmp, k1, k2, k3, k4, p, rhs_buf,
+                   Axp, Ayp, Bxp, Byp,
+                   u_phys, v_phys, Ax_phys, Ay_phys, Bx_phys, By_phys,
+                   plan_f, plan_i)
+end
+
+function build_L_matrix(kh, f, N, H, nk, nl)
+    L = zeros(ComplexF64, nk, nl, 4, 4)
+    for i in 1:nk, j in 1:nl
+        kh_val = kh[i, j, 1]
+        if kh_val == 0 continue end
+        mu = N .* kh_val .* H[1:3] ./ f
+        
+        a1 = (f * kh_val / (N[1] * tanh(mu[1]))); b1 = (f * kh_val / (N[1] * sinh(mu[1])))
+        a2 = (f * kh_val / (N[2] * tanh(mu[2]))); b2 = (f * kh_val / (N[2] * sinh(mu[2])))
+        a3 = (f * kh_val / (N[3] * tanh(mu[3]))); b3 = (f * kh_val / (N[3] * sinh(mu[3])))
+        
+        L[i, j, 1, 1] = -a1;       L[i, j, 1, 2] = +b1
+        L[i, j, 2, 1] = +b1;       L[i, j, 2, 2] = -(a1 + a2); L[i, j, 2, 3] = +b2
+        L[i, j, 3, 2] = +b2;       L[i, j, 3, 3] = -(a2 + a3); L[i, j, 3, 4] = +b3
+        L[i, j, 4, 3] = +b3;       L[i, j, 4, 4] = -a3
+    end
+    return L
+end
+
+function init_drag!(m::QGModel; r_bottom=0.0, r_surface=0.0, r_interior=0.0)
+    fill!(m.rdrag, r_interior)
+    m.rdrag[1] = r_surface
+    m.rdrag[end] = r_bottom
+end
+
+function update_diffusion!(m::QGModel)
+    for z in 1:m.nz
+        for j in 1:size(m.diffusion_factor, 2), i in 1:size(m.diffusion_factor, 1)
+            k2 = m.kh[i, j, 1]^2
+            if k2 == 0.0
+                m.diffusion_factor[i, j, z] = 1.0
+            else
+                hyper = exp(-m.nu * (k2^(m.diffexp / 2.0)) * m.dt)
+                hypo  = exp(-m.hypodiff[z] / k2 * m.dt)
+                m.diffusion_factor[i, j, z] = hyper * hypo
+            end
+        end
+    end
+    m.diffusion_initialized = true
+end
+
+# =============================================================================
+# 3. Core Physics: RHS and Stepping
+# =============================================================================
+function invert_pv!(m::QGModel, q_in)
+    fill!(m.p, 0.0)
+    for j in 1:size(q_in, 2), i in 1:size(q_in, 1)
+        if m.kh[i, j, 1] > 0
+            for z1 in 1:m.nz, z2 in 1:m.nz
+                m.p[i, j, z1] += m.L_inv[i, j, z1, z2] * q_in[i, j, z2]
+            end
+        end
+    end
+end
+
+function jacobian!(m::QGModel, A, B)
+    @. m.Axp = 1im * m.k * A
+    @. m.Ayp = 1im * m.l * A
+    @. m.Bxp = 1im * m.k * B
+    @. m.Byp = 1im * m.l * B
+
+    mul!(m.Ax_phys, m.plan_i, m.Axp)
+    mul!(m.Ay_phys, m.plan_i, m.Ayp)
+    mul!(m.Bx_phys, m.plan_i, m.Bxp)
+    mul!(m.By_phys, m.plan_i, m.Byp)
+
+    @. m.u_phys = m.Ax_phys * m.By_phys - m.Ay_phys * m.Bx_phys
+    mul!(m.rhs_buf, m.plan_f, m.u_phys)
+
+    @. m.rhs_buf = m.rhs_buf * m.dealias_mask
+end
+
+function advrhs!(rhs_out, q_in, m::QGModel)
+    invert_pv!(m, q_in)
+    jacobian!(m, m.p, q_in)
+
+    u_3d     = reshape(m.u, 1, 1, :)
+    v_3d     = reshape(m.v, 1, 1, :)
+    qx_3d    = reshape(m.qx, 1, 1, :)
+    qy_3d    = reshape(m.qy, 1, 1, :)
+    rdrag_3d = reshape(m.rdrag, 1, 1, :)
+
+    @. rhs_out = -m.rhs_buf - 
+                 1im * (m.k * u_3d + m.l * v_3d) * q_in - 
+                 1im * (m.k * qy_3d - m.l * qx_3d) * m.p + 
+                 rdrag_3d * (m.kh^2) * m.p
+
+    rhs_out[1, 1, :] .= 0.0 + 0.0im
+    @. rhs_out = rhs_out * m.dealias_mask
+end
+
+function timestep!(m::QGModel)
+    if !m.diffusion_initialized
+        update_diffusion!(m)
+    end
+
+    advrhs!(m.k1, m.q, m)
+    @. m.qtmp = m.q + 0.5 * m.dt * m.k1
+
+    advrhs!(m.k2, m.qtmp, m)
+    @. m.qtmp = m.q + 0.5 * m.dt * m.k2
+
+    advrhs!(m.k3, m.qtmp, m)
+    @. m.qtmp = m.q + m.dt * m.k3
+
+    advrhs!(m.k4, m.qtmp, m)
+    @. m.q = m.q + (m.dt / 6.0) * (m.k1 + 2*m.k2 + 2*m.k3 + m.k4)
+
+    @. m.q = m.q * m.diffusion_factor
+    m.clock += m.dt
+end
+
+"""
+    double_resolution!(new_model::QGModel, old_model::QGModel)
+"""
+function double_resolution!(new_model::QGModel, old_model::QGModel)
+    old_n = old_model.n
+    new_n = new_model.n
+
+    if new_n != old_n * 2
+        error("new_model must have exactly twice the grid size of old_model.")
+    end
+
+    half_old = div(old_n, 2)
+    old_kx_len = div(old_n, 2) + 1
+
+    fill!(new_model.q, 0.0)
+
+    # Copy positive & negative l frequencies correctly in column-major order
+    new_model.q[1:old_kx_len, 1:half_old, :] .= old_model.q[:, 1:half_old, :]
+    new_model.q[1:old_kx_len, new_n - half_old + 1:new_n, :] .= old_model.q[:, half_old + 1:old_n, :]
+
+    new_model.q .*= 4.0
+    new_model.clock = old_model.clock
+
+    return new_model
+end
+
+"""
+    screenlog(model::QGModel, start_time::Float64)
+"""
+function screenlog(model::QGModel, start_time::Float64)
+    wall_time = time() - start_time
+    model_day = model.clock / 86400.0
+
+    dx = model.a / model.n
+    u_spec = -1im .* model.l .* model.p
+    u_phys = irfft(u_spec, model.n, (1, 2))
+
+    has_nans = false
+    print(@sprintf("Day: %6.2f | Wall: %7.2fs |", model_day, wall_time))
+
+    for i in 1:model.nz
+        max_u = maximum(abs, view(u_phys, :, :, i))
+        cfl = max_u * model.dt / dx
+
+        if isnan(max_u)
+            has_nans = true
+        end
+
+        print(@sprintf(" cfl_%d:%.3e", i, cfl))
+    end
+
+    println()
+    return has_nans
+end
+
+"""
+    simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::Int=10)
+"""
+function simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::Int=10)
+    println("Starting simulation for $nsteps steps...")
+    start_time = time()
+
+    for step in 1:nsteps
+        timestep!(model)
+
+        for diag in diagnostics
+            compute!(diag, model)
+        end
+
+        if step % log_every == 0
+            has_nans = screenlog(model, start_time)
+
+            if has_nans
+                println("Model blew up at step $step (Day $(round(model.clock/86400, digits=2))).")
+                break
+            end
+        end
+    end
+    println("Simulation ended.")
+end
