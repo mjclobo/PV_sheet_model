@@ -55,6 +55,7 @@ mutable struct QGModel{T, C, P, IP, M}
     plan_i::IP
 end
 
+include(src_dir*"tracer.jl")
 
 # =============================================================================
 # 2. Initialization & Grid Setup
