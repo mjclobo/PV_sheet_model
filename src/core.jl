@@ -55,6 +55,7 @@ mutable struct QGModel{T, C, P, IP, M}
     plan_i::IP
 end
 
+
 # =============================================================================
 # 2. Initialization & Grid Setup
 # =============================================================================
@@ -194,6 +195,7 @@ end
 # =============================================================================
 # 3. Core Physics: RHS and Stepping (Vectorized Matrix Operations)
 # =============================================================================
+#=
 function invert_pv!(m::QGModel, q_in)
     fill!(m.p, 0.0)
     nk = size(q_in, 1)
@@ -202,6 +204,26 @@ function invert_pv!(m::QGModel, q_in)
         if m.kh[i, j, 1] > 0
             for z1 in 1:m.nz, z2 in 1:m.nz
                 m.p[i, j, z1] += m.L_inv[i, j, z1, z2] * q_in[i, j, z2]
+            end
+        end
+    end
+end
+=#
+function invert_pv!(m::QGModel, q_in)
+    fill!(m.p, 0.0)
+    nk = size(q_in, 1)
+    nl = size(q_in, 2)
+
+    # Loop order flipped! Outer loops for Z, inner loops for spatial grid (i, j)
+    # This perfectly matches Julia's column-major memory layout.
+    for z2 in 1:m.nz
+        for z1 in 1:m.nz
+            for j in 1:nl
+                for i in 1:nk
+                    if m.kh[i, j, 1] > 0
+                        @inbounds m.p[i, j, z1] += m.L_inv[i, j, z1, z2] * q_in[i, j, z2]
+                    end
+                end
             end
         end
     end
@@ -453,7 +475,7 @@ end
     screenlog(model::QGModel, start_time::Float64)
 """
 function screenlog(model::QGModel, start_time::Float64)
-    wall_time = time() - start_time
+    wall_time = Base.time() - start_time
     model_day = model.clock / 86400.0
 
     dx = model.a / model.n
@@ -478,19 +500,31 @@ function screenlog(model::QGModel, start_time::Float64)
     return has_nans
 end
 
+
+# tracer-related
+# Strict Type Barriers
+advance_tracer!(::Nothing, m::QGModel) = nothing
+advance_tracer!(tracer::PassiveTracer, m::QGModel) = timestep_tracer!(tracer, m)
+
+
+# simulate
 """
     simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::Int=10)
 """
-function simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::Int=10)
+function simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::Int=10, tracer=nothing)
     println("Starting simulation for $nsteps steps...")
-    start_time = time()
+    start_time = Base.time()
 
     for step in 1:nsteps
         timestep!(model)
 
-        for diag in diagnostics
-            compute!(diag, model)
-        end
+	# Type-Stable Tracer Step ---
+        advance_tracer!(tracer, model)
+
+        #for diag in diagnostics
+        #    compute!(diag, model)
+        #end
+	foreach(diag -> compute!(diag, model), diags)
 
         if step % log_every == 0
             has_nans = screenlog(model, start_time)

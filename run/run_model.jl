@@ -1,11 +1,14 @@
 # run.jl
-src_dir = "/home/matt/Desktop/research/QG/4Smodel/julia_src/"
+src_dir = "/home/matt/Desktop/research/QG/4Smodel/PV_sheet_model/src/"
 include(src_dir * "diagnostics.jl")
 
 using LinearAlgebra
 using Printf
 using JLD2  # For saving/loading data exactly like Python's pickle and npz
 using Random: seed!
+
+# Use all available CPU cores for Fourier Transforms
+FFTW.set_num_threads(minimum([1, Threads.nthreads()]))
 
 # =============================================================================
 # Parameters
@@ -29,15 +32,15 @@ H  = [200.0, 500.0, 3300.0]
 Sy = [0.0, 0.0, 0.0]
 Sx = [6e-5, 2e-4, 5e-6] 
 sx = 0.0
-sy = 0.0 # 5e-4
+sy = 5e-4
 
 L_domain = 4e6
 Nft = 256
 dt = 2500.0
 
-ndays  = 1500.0  
+ndays  = 1500.0 # 1500.0  
 nsteps = round(Int, ndays * 24 * 3600 / dt)
-log_every = 250
+log_every = 50
 
 
 #######################################
@@ -80,7 +83,7 @@ end
 # =============================================================================
 
 # Configuration flags
-restart = false
+restart = true
 double_res = false  # Set to true to double grid size, false to maintain resolution
 
 if restart
@@ -153,106 +156,64 @@ else
 
     # --- Exact Python Physics Setup ---
     kmax = π * Nft / L_domain
-    model.nu = 10.0 / (kmax^10 * dt)
+    model.nu = 1.0 / (kmax^10 * dt)
     model.diffexp = 10.0
     model.hypodiff = 0.0 .* 1e-16 .* ones(4)
 
-    init_drag!(model, r_surface=0.0, r_bottom=0.0)
+    init_drag!(model, r_surface=0.0, r_bottom=0.0)  # there is still quadratic drag!!
 
     # Pre-calculate the exponential decay arrays
     update_diffusion!(model)
 end
-
-
-#=
-if restart
-    checkpoint_path = joinpath(save_dir, "checkpoint_latest.jld2")
-    @load checkpoint_path model_state
-   
-
-   
-    # --- Physics Setup for New Resolution ---
-    kmax = π * new_Nft / L_domain
-    model.nu = 1.0 / (kmax^8 * dt)
-    model.diffexp = 8.0
-    model.hypodiff = [0.0, 0.0, 0.0, 0.0] 
-    
-    init_drag!(model, r_surface=0.0, r_bottom=0.001)
-    
-    # Pre-calculate the exponential decay arrays
-    update_diffusion!(model)
-else
-    println("Initializing Fresh Model...")
-    model = FSS_Model(4, Nft, L_domain, dt, f, N, H, Sx, Sy, sx, sy)
-    
-    # Init PV with noise
-    seed!(1234)
-    noise = randn(Nft, Nft, 4) * 1e-3
-    mul!(model.q, model.plan_f, noise)
-    model.q[1, 1, :] .= 0.0 
-    
-    # --- Exact Python Physics Setup ---
-    kmax = π * Nft / L_domain
-    model.nu =  10.0 / (kmax^8 * dt)
-    model.diffexp = 8.0
-    model.hypodiff = 0.0 .* 1e-16 .* ones(4)  
-    
-    init_drag!(model, r_surface=0.0, r_bottom=0.001)
-    
-    # Pre-calculate the exponential decay arrays
-    update_diffusion!(model)
-end
-=#
 
 
 # =============================================================================
 # Diagnostics Setup
 # =============================================================================
-stats = CoreStatsTracker(12 * 3600.0) # 
-
-# Track budgets at specific depths
-z_targets = [0.0, -H[1], -H[1]-H[2]] 
-budgets = UnifiedQGBudgets(3600.0 * 24.0, z_targets, model.n)
-
-# Generate a 4-panel PV/EKE snapshot every 5 days
-plot_freq = 15.0 * 86400.0
-plotter = SnapshotPlotter(plot_freq, save_dir, stats)
-
 # define diags tuple
-diags = (stats, budgets, plotter)
+diags = () # (stats, hovmoller, budgets, plotter, eddy_fluxes)
+
+##################################
+## TRACER
+#####################################
+
+# Initialize the tracer with a background diffusivity (e.g., 10.0 m^2/s)
+# and a mean meridional gradient of 1.0
+tracer = init_tracer(model, κ=10.0, Γ=1.0)
 
 # =============================================================================
 # Main Loop
 # =============================================================================
+ndays  = 10.0 # 1500.0  
+nsteps = round(Int, ndays * 24 * 3600 / dt)
+
 PyPlot.pygui(false)
 
-simulate!(model, nsteps, diags, log_every=150)
+simulate!(model, nsteps, diags, log_every=150, tracer=nothing) #tracer)
 
 PyPlot.pygui(true)
+
 # =============================================================================
 # Save Data to Disk
 # =============================================================================
-println("Saving data to disk...")
+println("Saving diagnostics to disk...")
 
-# Save EKE tracker data
-tracker_file = joinpath(save_dir, "core_stats.jld2")
-t_hist_arr = stats.t_history
-eke_hist_arr = hcat(stats.eke_history...)' # Convert to matrix
-@save tracker_file time=t_hist_arr eke=eke_hist_arr
-println("Saved stats to: ", tracker_file)
-
-# Save running mean budgets
-final_budgets = get_running_means(budgets)
-if !isnothing(final_budgets)
-    budget_file = joinpath(save_dir, "unified_running_means.jld2")
-    
-    # Save the entire dictionary of 15 variables, plus the z_targets array
-    @save budget_file final_budgets z_targets
-    
-    println("Saved all 14 budget terms and w_rms to: ", budget_file)
+# Automagically loop through and save all your diagnostics
+for diag in diags
+    save_diagnostic!(diag, save_dir)
 end
 
-# Save model checkpoint (to restart later)
+# SAVE TRACER
+println("Saving tracer state...")
+
+# Transform the final spectral tracer back to physical space for saving
+mul!(tracer.c_phys, model.plan_i, tracer.c)
+
+tracer_file = joinpath(save_dir, "tracer_final.jld2")
+c_state = tracer.c_phys
+@save tracer_file c_phys=c_state
+
+# Save the final model state checkpoint for restarts
 checkpoint_file = joinpath(save_dir, "checkpoint_latest.jld2")
 q_state = model.q
 clock_state = model.clock
@@ -260,8 +221,5 @@ clock_state = model.clock
 println("Saved model checkpoint to: ", checkpoint_file)
 
 println("Run finished")
-
-
-
 
 

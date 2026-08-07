@@ -7,7 +7,7 @@ using Printf
 using JLD2  # For saving/loading data exactly like Python's pickle and npz
 using PyPlot
 
-PyPlot.pygui(false)
+# PyPlot.pygui(false)
 # =============================================================================
 # Parameters
 # =============================================================================

@@ -2,6 +2,7 @@
 include(src_dir * "core.jl")
 include(src_dir * "linear_stability.jl")
 
+
 using StaticArrays
 using JLD2
 using PyPlot
@@ -532,3 +533,640 @@ function compute!(diag::SnapshotPlotter, m::QGModel)
         close(fig)
     end
 end
+
+
+
+# =============================================================================
+# Zonal Flow Hovmöller Tracker
+# =============================================================================
+mutable struct ZonalFlowTracker <: BaseDiagnostic
+    frequency::Float64
+    t_history::Vector{Float64}
+    u_zm_history::Vector{Matrix{Float64}} # Stores an (Ny, Nz) matrix per time step
+end
+
+ZonalFlowTracker(freq) = ZonalFlowTracker(freq, Float64[], Matrix{Float64}[])
+
+function compute!(diag::ZonalFlowTracker, m::QGModel)
+    if should_update(diag.frequency, m.clock, m.dt)
+        # Ensure the streamfunction (p) is synced with the current PV (q)
+        invert_pv!(m, m.q)
+
+        # Calculate u in spectral space using a scratch buffer (Axp)
+        # to prevent overwriting live state data during the FFT
+        @. m.Axp = -1im * m.l * m.p
+        mul!(m.u_phys, m.plan_i, m.Axp)
+
+        # Average along the zonal (x) direction (Dimension 1)
+        # Drop the singleton dimension to yield a 2D array: (Ny, Nz)
+        u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
+
+        push!(diag.t_history, m.clock)
+        push!(diag.u_zm_history, u_zm)
+    end
+end
+
+
+# =============================================================================
+# Eddy PV Flux Tracker (Heat, Vorticity, & Vertical Buoyancy Fluxes vs. y and k)
+# Includes Zonal-Mean Gradients and Eulerian Tracer Flux for Diffusivity Calculations
+# =============================================================================
+# Parameterize the struct {P} to securely type the FFT plan instead of using Any
+mutable struct EddyFluxTracker{P} <: BaseDiagnostic
+    frequency::Float64
+    start_time::Float64  
+    n_samples::Int
+    z_targets::Vector{Float64}
+    n_quad::Int
+    
+    # 3D Arrays for running sums: (N_k, N_y, N_targets)
+    v_zeta_flux::Array{Float64, 3}
+    v_b_flux::Array{Float64, 3}
+    w_b_flux::Array{Float64, 3}
+    v_c_flux::Array{Float64, 3}  
+
+    # 2D Arrays for running mean gradients: (N_y, N_targets)
+    dq_dy::Array{Float64, 2}
+    db_dy::Array{Float64, 2}
+    dzeta_dy::Array{Float64, 2}
+    dc_dy::Array{Float64, 2}     # <-- NEW: Tracer perturbation gradient
+    
+    plan_rfft_x::P
+    tracer::PassiveTracer        
+end
+
+function EddyFluxTracker(freq::Float64, z_targets::Vector{Float64}, n::Int, tracer::PassiveTracer; n_quad::Int=12, start_time::Float64=0.0)
+    nk = div(n, 2) + 1
+    M = length(z_targets)
+    
+    v_zeta = zeros(Float64, nk, n, M)
+    v_b = zeros(Float64, nk, n, M)
+    w_b = zeros(Float64, nk, n, M)
+    v_c = zeros(Float64, nk, n, M) 
+
+    dq_dy = zeros(Float64, n, M)
+    db_dy = zeros(Float64, n, M)
+    dzeta_dy = zeros(Float64, n, M)
+    dc_dy = zeros(Float64, n, M) # <-- NEW
+    
+    dummy_phys = zeros(Float64, n, n)
+    # Using ESTIMATE is faster for startup than MEASURE and perfectly fine for 1D transforms
+    plan_rfft_x = plan_rfft(dummy_phys, 1, flags=FFTW.ESTIMATE) 
+    
+    return EddyFluxTracker(freq, start_time, 0, z_targets, n_quad, v_zeta, v_b, w_b, v_c, dq_dy, db_dy, dzeta_dy, dc_dy, plan_rfft_x, tracer)
+end
+
+function compute!(diag::EddyFluxTracker, m::QGModel)
+    # Explicitly return nothing to maintain type stability
+    if m.clock < diag.start_time 
+        return nothing 
+    end
+
+    if !should_update(diag.frequency, m.clock, m.dt) 
+        return nothing 
+    end
+
+    invert_pv!(m, m.q)
+    
+    nk = size(m.p, 1)
+    nl = size(m.p, 2)
+    n_phys = m.n
+    z_sheets = [0.0, -m.H[1], -m.H[1]-m.H[2], -sum(m.H[1:3])]
+    H_tot = sum(m.H[1:3])
+    
+    # -------------------------------------------------------------------------
+    # 1. Compute w_spec (omega) for all target depths via Green's function
+    # -------------------------------------------------------------------------
+    w_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
+    
+    # Setup Quadrature Nodes
+    z_primes = Float64[]; weights = Float64[]; layer_ids = Int[]
+    for l in 1:3
+        nodes = range(z_sheets[l+1], stop=z_sheets[l], length=diag.n_quad)
+        dw = step(nodes)
+        w_layer = fill(dw, diag.n_quad)
+        w_layer[1] *= 0.5; w_layer[end] *= 0.5
+        
+        append!(z_primes, nodes)
+        append!(weights, w_layer)
+        append!(layer_ids, fill(l-1, diag.n_quad))
+    end
+    
+    # Convolution Integral for Interior Forcing
+    for (idx, zp) in enumerate(z_primes)
+        l_zp = layer_ids[idx]
+        w_zp = weights[idx]
+        
+        for l in 1:nl, k in 1:nk
+            if m.kh[k, l, 1] == 0.0 continue end
+            psi_z, dpsi_dz = get_psi_z(m, m.p, zp, l_zp + 1, k, l)
+            b_z = m.f * dpsi_dz
+
+            u_spec = -1im * m.l[1, l, 1] * psi_z
+            v_spec =  1im * m.k[k, 1, 1] * psi_z
+
+            m.Axp[k, l, 1] = 1im * m.k[k, 1, 1] * u_spec
+            m.Ayp[k, l, 1] = 1im * m.l[1, l, 1] * u_spec
+            m.Bxp[k, l, 1] = 1im * m.k[k, 1, 1] * v_spec
+            m.Byp[k, l, 1] = 1im * m.l[1, l, 1] * v_spec
+            m.k1[k, l, 1]  = 1im * m.k[k, 1, 1] * b_z
+            m.k2[k, l, 1]  = 1im * m.l[1, l, 1] * b_z
+        end
+        
+        if m.nz > 1
+            m.Axp[:, :, 2:end] .= 0.0; m.Ayp[:, :, 2:end] .= 0.0
+            m.Bxp[:, :, 2:end] .= 0.0; m.Byp[:, :, 2:end] .= 0.0
+            m.k1[:, :, 2:end]  .= 0.0; m.k2[:, :, 2:end]  .= 0.0
+        end
+
+        mul!(m.u_phys, m.plan_i, m.Axp); ux = m.u_phys[:, :, 1]
+        mul!(m.u_phys, m.plan_i, m.Ayp); uy = m.u_phys[:, :, 1]
+        mul!(m.u_phys, m.plan_i, m.Bxp); vx = m.u_phys[:, :, 1]
+        mul!(m.u_phys, m.plan_i, m.Byp); vy = m.u_phys[:, :, 1]
+        mul!(m.u_phys, m.plan_i, m.k1);  bx = m.u_phys[:, :, 1]
+        mul!(m.u_phys, m.plan_i, m.k2);  by = m.u_phys[:, :, 1]
+
+        @. m.v_phys[:, :, 1] = ux * bx + vx * by
+        @. m.v_phys[:, :, 2] = uy * bx + vy * by
+        if m.nz > 2; m.v_phys[:, :, 3:end] .= 0.0; end
+
+        mul!(m.qtmp, m.plan_f, m.v_phys)
+
+        for l in 1:nl, k in 1:nk
+            kh = m.kh[k, l, 1]
+            if kh == 0.0 continue end
+            
+            forcing = -2.0 * (1im * m.k[k, 1, 1] * m.qtmp[k, l, 1] + 1im * m.l[1, l, 1] * m.qtmp[k, l, 2])
+            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
+            
+            coefs = solve_green_6x6(l_zp, zp, m1, m2, m3, z_sheets, z_sheets[2]-z_sheets[3], H_tot, m.f)
+            
+            for (i, zt) in enumerate(diag.z_targets)
+                G_val, _ = eval_green(coefs, zt, zp, l_zp, m1, m2, m3, z_sheets, H_tot)
+                w_spec[k, l, i] += G_val * forcing * w_zp
+            end
+        end
+    end
+    
+    # Boundary Forcing (WKB Topography)
+    for l in 1:nl, k in 1:nk
+        m.Axp[k, l, 1] = -1im * m.l[1, l, 1] * m.p[k, l, m.nz]
+        m.Ayp[k, l, 1] =  1im * m.k[k, 1, 1] * m.p[k, l, m.nz]
+    end
+    if m.nz > 1
+        m.Axp[:, :, 2:end] .= 0.0
+        m.Ayp[:, :, 2:end] .= 0.0
+    end
+    
+    mul!(m.u_phys, m.plan_i, m.Axp); u_bot = m.u_phys[:, :, 1]
+    mul!(m.v_phys, m.plan_i, m.Ayp); v_bot = m.v_phys[:, :, 1]
+
+    sx_val = hasproperty(m, :sx) ? m.sx : 0.0
+    sy_val = hasproperty(m, :sy) ? m.sy : 0.0
+    
+    @. m.u_phys[:, :, 1] = u_bot * sx_val + v_bot * sy_val
+    if m.nz > 1; m.u_phys[:, :, 2:end] .= 0.0; end
+    mul!(m.qtmp, m.plan_f, m.u_phys)
+    
+    for (i, zt) in enumerate(diag.z_targets)
+        for l in 1:nl, k in 1:nk
+            kh = m.kh[k, l, 1]
+            if kh == 0.0 continue end
+            
+            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
+            decay = zt < z_sheets[3] ? m3 * (zt + H_tot) : (zt < z_sheets[2] ? m3*m.H[3] + m2*(zt - z_sheets[3]) : m3*m.H[3] + m2*m.H[2] + m1*(zt - z_sheets[2]))
+            total_decay = m3*m.H[3] + m2*m.H[2] + m1*m.H[1]
+            
+            ratio = total_decay < 20.0 ? safesinh(total_decay - decay) / safesinh(total_decay) : exp(-decay)
+            if m1 == 0.0 ratio = -zt / H_tot end
+            
+            w_spec[k, l, i] += m.qtmp[k, l, 1] * ratio
+        end
+    end
+    
+    # -------------------------------------------------------------------------
+    # 2. Build Spectra components and transform
+    # -------------------------------------------------------------------------
+    for (i, zt) in enumerate(diag.z_targets)
+        layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        
+        # --- A. 1D Co-Spectra Fluxes ---
+        for l in 1:nl, k in 1:nk
+            kh2 = m.kh[k, l, 1]^2
+            psi_z, dpsi_dz = get_psi_z(m, m.p, zt, layer, k, l)
+            
+            # Pack spectra into scratch buffers
+            m.Axp[k, l, 1] =  1im * m.k[k, 1, 1] * psi_z  # v_spec
+            m.Ayp[k, l, 1] = -kh2 * psi_z                 # zeta_spec
+            m.Bxp[k, l, 1] =  m.f * dpsi_dz               # b_spec
+            m.Byp[k, l, 1] =  w_spec[k, l, i]             # w_spec
+        end
+        
+        if m.nz > 1
+            m.Axp[:, :, 2:end] .= 0.0
+            m.Ayp[:, :, 2:end] .= 0.0
+            m.Bxp[:, :, 2:end] .= 0.0
+            m.Byp[:, :, 2:end] .= 0.0
+        end
+        
+        # Transform back to 2D physical space (x, y)
+        mul!(m.u_phys, m.plan_i, m.Axp); v_phys = m.u_phys[:, :, 1]
+        mul!(m.v_phys, m.plan_i, m.Ayp); zeta_phys = m.v_phys[:, :, 1]
+        mul!(m.Ax_phys, m.plan_i, m.Bxp); b_phys = m.Ax_phys[:, :, 1]
+        mul!(m.Ay_phys, m.plan_i, m.Byp); w_phys = m.Ay_phys[:, :, 1]
+        
+        # Grab Tracer Concentration & transform
+        for l in 1:nl, k in 1:nk
+            m.qtmp[k, l, 1] = diag.tracer.c[k, l, layer]
+        end
+        if m.nz > 1; m.qtmp[:, :, 2:end] .= 0.0; end
+        mul!(m.Bx_phys, m.plan_i, m.qtmp); c_phys = m.Bx_phys[:, :, 1]
+        
+        # Transform to 1D spectral space along the x-axis -> (k, y)
+        v_ky = diag.plan_rfft_x * v_phys
+        zeta_ky = diag.plan_rfft_x * zeta_phys
+        b_ky = diag.plan_rfft_x * b_phys
+        w_ky = diag.plan_rfft_x * w_phys
+        c_ky = diag.plan_rfft_x * c_phys
+        
+        # Compute 1D co-spectra (zonal mean fluxes) at each latitude y
+        norm_factor = 1.0 / (n_phys^2)
+        for y in 1:n_phys
+            for k in 1:nk
+                factor = (k == 1 || k == nk) ? 1.0 : 2.0
+                
+                diag.v_zeta_flux[k, y, i] += factor * real(conj(v_ky[k, y]) * zeta_ky[k, y]) * norm_factor
+                diag.v_b_flux[k, y, i]    += factor * real(conj(v_ky[k, y]) * b_ky[k, y]) * norm_factor
+                diag.w_b_flux[k, y, i]    += factor * real(conj(w_ky[k, y]) * b_ky[k, y]) * norm_factor
+                diag.v_c_flux[k, y, i]    += factor * real(conj(v_ky[k, y]) * c_ky[k, y]) * norm_factor
+            end
+        end
+
+        # --- B. Zonal-Mean Time-Mean Gradients ---
+        # Isolate the k=0 (zonal wavenumber zero) mode to compute the exact zonal mean
+        fill!(m.Axp, 0.0); fill!(m.Ayp, 0.0); fill!(m.Bxp, 0.0); fill!(m.Byp, 0.0) # <-- NEW: Zero Byp
+        
+        for l in 1:nl
+            # 1 corresponds to k_x = 0
+            psi_z, dpsi_dz = get_psi_z(m, m.p, zt, layer, 1, l)
+            il = 1im * m.l[1, l, 1]
+            
+            m.Axp[1, l, 1] = il * (-m.kh[1, l, 1]^2 * psi_z)  # dzeta_dy
+            m.Ayp[1, l, 1] = il * (m.f * dpsi_dz)             # db_dy
+            m.Bxp[1, l, 1] = il * m.q[1, l, layer]            # dq_dy
+            m.Byp[1, l, 1] = il * diag.tracer.c[1, l, layer]  # <-- NEW: dc_dy (perturbation gradient)
+        end
+        
+        mul!(m.u_phys, m.plan_i, m.Axp)
+        mul!(m.v_phys, m.plan_i, m.Ayp)
+        mul!(m.Ax_phys, m.plan_i, m.Bxp)
+        mul!(m.Ay_phys, m.plan_i, m.Byp) # <-- NEW
+        
+        # Extract the 1D physical y-profile (x=1 is identical for all x when k=0)
+        @. diag.dzeta_dy[:, i] += m.u_phys[1, :, 1]
+        @. diag.db_dy[:, i]    += m.v_phys[1, :, 1]
+        @. diag.dq_dy[:, i]    += m.Ax_phys[1, :, 1]
+        @. diag.dc_dy[:, i]    += m.Ay_phys[1, :, 1] # <-- NEW
+    end
+    
+    diag.n_samples += 1
+
+    return nothing
+end
+
+function get_running_means(diag::EddyFluxTracker)
+    if diag.n_samples == 0 return nothing end
+    return Dict(
+        "samples" => diag.n_samples,
+        "v_zeta_flux" => diag.v_zeta_flux ./ diag.n_samples,
+        "v_b_flux" => diag.v_b_flux ./ diag.n_samples,
+        "w_b_flux" => diag.w_b_flux ./ diag.n_samples,
+        "v_c_flux" => diag.v_c_flux ./ diag.n_samples, 
+        "dq_dy" => diag.dq_dy ./ diag.n_samples,
+        "db_dy" => diag.db_dy ./ diag.n_samples,
+        "dzeta_dy" => diag.dzeta_dy ./ diag.n_samples,
+        "dc_dy" => diag.dc_dy ./ diag.n_samples, # <-- NEW
+        "z_targets" => diag.z_targets
+    )
+end
+
+
+# =============================================================================
+# Phase Speed Tracker (Energy-Weighted Cross-Spectral Method)
+# =============================================================================
+mutable struct PhaseSpeedTracker{P} <: BaseDiagnostic
+    frequency::Float64
+    start_time::Float64
+    n_samples::Int
+    z_targets::Vector{Float64}
+
+    # Storage for the previous timestep to calculate the time derivative
+    psi_ky_prev::Array{ComplexF64, 3}
+
+    # Running sums for the cross-spectrum
+    cross_spectrum::Array{ComplexF64, 3}
+    power_spectrum::Array{Float64, 3}
+
+    last_time::Float64
+    mean_dt::Float64
+
+    plan_rfft_x::P
+end
+
+function PhaseSpeedTracker(freq::Float64, z_targets::Vector{Float64}, n::Int; start_time::Float64=0.0)
+    nk = div(n, 2) + 1
+    M = length(z_targets)
+
+    psi_ky_prev = zeros(ComplexF64, nk, n, M)
+    cross_spectrum = zeros(ComplexF64, nk, n, M)
+    power_spectrum = zeros(Float64, nk, n, M)
+
+    dummy_phys = zeros(Float64, n, n)
+    plan_rfft_x = plan_rfft(dummy_phys, 1, flags=FFTW.ESTIMATE)
+
+    return PhaseSpeedTracker(freq, start_time, 0, z_targets,
+                             psi_ky_prev, cross_spectrum, power_spectrum,
+                             0.0, 0.0, plan_rfft_x)
+end
+
+function compute!(diag::PhaseSpeedTracker, m::QGModel)
+    if m.clock < diag.start_time return nothing end
+    if !should_update(diag.frequency, m.clock, m.dt) return nothing end
+
+    invert_pv!(m, m.q)
+
+    nk = size(m.p, 1)
+    nl = size(m.p, 2)
+    n_phys = m.n
+    z_sheets = [0.0, -m.H[1], -m.H[1]-m.H[2], -sum(m.H[1:3])]
+
+    for (i, zt) in enumerate(diag.z_targets)
+        layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+
+        # 1. Build physical streamfunction at target depth
+        for l in 1:nl, k in 1:nk
+            psi_z, _ = get_psi_z(m, m.p, zt, layer, k, l)
+            m.Axp[k, l, 1] = psi_z
+        end
+        if m.nz > 1; m.Axp[:, :, 2:end] .= 0.0; end
+
+        mul!(m.u_phys, m.plan_i, m.Axp)
+        psi_phys = m.u_phys[:, :, 1]
+
+        # 2. 1D FFT strictly along the x-axis -> (k, y)
+        psi_ky = diag.plan_rfft_x * psi_phys
+
+        # 3. Compute cross-spectrum if we have a previous sample
+        if diag.n_samples > 0
+            for y in 1:n_phys, k in 1:nk
+                # Cross-spectrum: Ψ(t) * Ψ*(t - Δt)
+                diag.cross_spectrum[k, y, i] += psi_ky[k, y] * conj(diag.psi_ky_prev[k, y, i])
+                diag.power_spectrum[k, y, i] += abs2(psi_ky[k, y])
+            end
+        end
+
+        # 4. Save current state for next step
+        diag.psi_ky_prev[:, :, i] .= psi_ky
+    end
+
+    if diag.n_samples > 0
+        diag.mean_dt += (m.clock - diag.last_time)
+    end
+
+    diag.last_time = m.clock
+    diag.n_samples += 1
+
+    return nothing
+end
+
+function get_running_means(diag::PhaseSpeedTracker, m::QGModel)
+    if diag.n_samples <= 1 return nothing end
+
+    nk, ny, M = size(diag.cross_spectrum)
+    cw = zeros(Float64, nk, ny, M)
+
+    avg_dt = diag.mean_dt / (diag.n_samples - 1)
+
+    for i in 1:M
+        for y in 1:ny
+            for k in 1:nk
+                k_x = m.k[k, 1, 1]
+                if k_x == 0.0
+                    cw[k, y, i] = 0.0
+                else
+                    # Phase shift Δθ = -k * c * Δt
+                    # c = -Δθ / (k * Δt)
+                    phase_shift = angle(diag.cross_spectrum[k, y, i])
+                    cw[k, y, i] = -phase_shift / (k_x * avg_dt)
+                end
+            end
+        end
+    end
+
+    return Dict(
+        "samples" => diag.n_samples,
+        "c_w" => cw,
+        "power_spectrum" => diag.power_spectrum ./ (diag.n_samples - 1),
+        "z_targets" => diag.z_targets,
+        "avg_dt" => avg_dt
+    )
+end
+
+# =============================================================================
+# Effective Diffusivity Tracker (Nakamura Area-Coordinates)
+# =============================================================================
+mutable struct EffectiveDiffusivityTracker <: BaseDiagnostic
+    frequency::Float64
+    start_time::Float64
+    n_samples::Int
+
+    tracer::PassiveTracer  # Reference to the live tracer module
+    L::Float64             # Domain length (assumes square domain)
+
+    # 2D Arrays for running means: (N_y, N_layers)
+    K_eff::Array{Float64, 2}
+    C_eq::Array{Float64, 2}
+end
+
+function EffectiveDiffusivityTracker(freq::Float64, tracer::PassiveTracer, n::Int, nz::Int, L::Float64; start_time::Float64=0.0)
+    K_eff = zeros(Float64, n, nz)
+    C_eq = zeros(Float64, n, nz)
+
+    return EffectiveDiffusivityTracker(freq, start_time, 0, tracer, L, K_eff, C_eq)
+end
+
+function compute!(diag::EffectiveDiffusivityTracker, m::QGModel)
+    if m.clock < diag.start_time return nothing end
+    if !should_update(diag.frequency, m.clock, m.dt) return nothing end
+
+    nx = m.n
+    ny = m.n
+    dy = diag.L / ny
+
+    # Create the background physical y-grid to add the mean gradient
+    y_grid = [diag.L * (j - 1) / ny for i in 1:nx, j in 1:ny]
+
+    for z in 1:m.nz
+        # 1. Compute exact spectral gradients of the perturbation
+        @. m.Axp[:, :, 1] = 1im * m.k[:, :, 1] * diag.tracer.c[:, :, z]
+        @. m.Ayp[:, :, 1] = 1im * m.l[:, :, 1] * diag.tracer.c[:, :, z]
+
+        # Transform perturbation gradients to physical space
+        mul!(m.Ax_phys, m.plan_i, m.Axp) # ∂c'/∂x
+        mul!(m.Ay_phys, m.plan_i, m.Ayp) # ∂c'/∂y
+
+        # Transform perturbation concentration to physical space
+        @. m.Axp[:, :, 1] = diag.tracer.c[:, :, z]
+        mul!(m.u_phys, m.plan_i, m.Axp)
+        c_phys = m.u_phys[:, :, 1]
+
+        # 2. Add the background gradient to get TOTAL tracer fields
+        # Total C = c' + Γ * y
+        C_tot = c_phys .+ (diag.tracer.Γ .* y_grid)
+
+        # |∇C|² = (∂c'/∂x)² + (∂c'/∂y + Γ)²
+        grad_C_sq = m.Ax_phys[:, :, 1].^2 .+ (m.Ay_phys[:, :, 1] .+ diag.tracer.Γ).^2
+
+        # 3. Flatten and Sort (Map to Equivalent Latitude)
+        C_flat = vec(C_tot)
+        g_flat = vec(grad_C_sq)
+
+        sort_idx = sortperm(C_flat)
+        C_sorted = C_flat[sort_idx]
+        g_sorted = g_flat[sort_idx]
+
+        # 4. Bin into Ny Equivalent Latitude Bands
+        C_eq_step = zeros(ny)
+        g_eq_step = zeros(ny)
+        pts_per_bin = nx
+
+        for j in 1:ny
+            start_idx = (j - 1) * pts_per_bin + 1
+            end_idx = j * pts_per_bin
+
+            C_eq_step[j] = sum(C_sorted[start_idx:end_idx]) / pts_per_bin
+            g_eq_step[j] = sum(g_sorted[start_idx:end_idx]) / pts_per_bin
+        end
+
+        # 5. Calculate Equivalent Gradient (∂C / ∂Ye)
+        dC_dYe = zeros(ny)
+
+        for j in 2:(ny-1)
+            dC_dYe[j] = (C_eq_step[j+1] - C_eq_step[j-1]) / (2.0 * dy)
+        end
+        dC_dYe[1] = (C_eq_step[2] - C_eq_step[1]) / dy
+        dC_dYe[ny] = (C_eq_step[ny] - C_eq_step[ny-1]) / dy
+
+        # 6. Compute K_eff and add to running sum
+        for j in 1:ny
+            if abs(dC_dYe[j]) > 1e-10
+                diag.K_eff[j, z] += diag.tracer.κ * g_eq_step[j] / (dC_dYe[j]^2)
+            else
+                diag.K_eff[j, z] += diag.tracer.κ
+            end
+            diag.C_eq[j, z] += C_eq_step[j]
+        end
+    end
+
+    diag.n_samples += 1
+    return nothing
+end
+
+function get_running_means(diag::EffectiveDiffusivityTracker)
+    if diag.n_samples == 0 return nothing end
+    return Dict(
+        "samples" => diag.n_samples,
+        "K_eff" => diag.K_eff ./ diag.n_samples,
+        "C_eq" => diag.C_eq ./ diag.n_samples,
+        "kappa_bg" => diag.tracer.κ
+    )
+end
+
+# =============================================================================
+# Automated Diagnostic Saving
+# =============================================================================
+using JLD2
+
+# Fallback: Does nothing for diagnostics that don't explicitly need saving
+# (e.g., SnapshotPlotter, StateSaver)
+save_diagnostic!(diag::BaseDiagnostic, save_dir::String) = nothing
+
+# CoreStatsTracker Saver
+function save_diagnostic!(diag::CoreStatsTracker, save_dir::String)
+    tracker_file = joinpath(save_dir, "core_stats.jld2")
+    t_hist = diag.t_history
+    eke_hist = hcat(diag.eke_history...)'
+    
+    @save tracker_file time_hist=t_hist eke=eke_hist
+    println("Saved CoreStatsTracker to: ", tracker_file)
+end
+
+# ZonalFlowTracker Saver
+function save_diagnostic!(diag::ZonalFlowTracker, save_dir::String)
+    hov_file = joinpath(save_dir, "hovmoller.jld2")
+    t_hov = diag.t_history
+    u_zm_arr = cat(diag.u_zm_history..., dims=3) 
+    
+    @save hov_file time_Hov=t_hov u_zm=u_zm_arr
+    println("Saved ZonalFlowTracker to: ", hov_file)
+end
+
+# UnifiedQGBudgets Saver
+function save_diagnostic!(diag::UnifiedQGBudgets, save_dir::String)
+    final_budgets = get_running_means(diag)
+    if !isnothing(final_budgets)
+        budget_file = joinpath(save_dir, "unified_running_means.jld2")
+        z_targs = diag.z_targets
+        
+        @save budget_file final_budgets=final_budgets z_targets=z_targs
+        println("Saved UnifiedQGBudgets to: ", budget_file)
+    end
+end
+
+# EddyFluxTracker Saver
+function save_diagnostic!(diag::EddyFluxTracker, save_dir::String)
+    final_eddy_fluxes = get_running_means(diag)
+    if !isnothing(final_eddy_fluxes)
+        eddy_file = joinpath(save_dir, "eddy_fluxes.jld2")
+        
+        @save eddy_file final_eddy_fluxes=final_eddy_fluxes
+        println("Saved EddyFluxTracker to: ", eddy_file)
+    end
+end
+
+
+# PhaseSpeedTracker Saver
+function save_diagnostic!(diag::PhaseSpeedTracker, save_dir::String)
+    # Note: We need access to the model grid to extract wavenumbers (m.k)
+    # We assume 'model' is in the global scope of your run script.
+    final_speeds = get_running_means(diag, model)
+    if !isnothing(final_speeds)
+        speed_file = joinpath(save_dir, "phase_speeds.jld2")
+        @save speed_file final_speeds=final_speeds
+        println("Saved PhaseSpeedTracker to: ", speed_file)
+    end
+end
+
+
+# EffectiveDiffusivityTracker Saver
+function save_diagnostic!(diag::EffectiveDiffusivityTracker, save_dir::String)
+    final_keff = get_running_means(diag)
+    if !isnothing(final_keff)
+        keff_file = joinpath(save_dir, "effective_diffusivity.jld2")
+        @save keff_file final_keff=final_keff
+        println("Saved EffectiveDiffusivityTracker to: ", keff_file)
+    end
+end
+
+
+
+
+
+
+
+
+
+
+
+
+
