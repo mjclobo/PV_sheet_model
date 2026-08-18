@@ -12,6 +12,7 @@ using Statistics
 # =============================================================================
 # 1. Re-define Parameters (Must exactly match the run that generated the data)
 # =============================================================================
+#=
 f  = 1e-4
 
 N  = [1e-3, 7e-3, 5e-4]
@@ -42,7 +43,7 @@ println("Target directory: ", save_dir)
 # =============================================================================
 println("Initializing placeholder QGModel for operators...")
 model = FSS_Model(4, Nft, L_domain, dt, f, N, H, Sx, Sy, sx, sy)
-
+=#
 # =============================================================================
 # 3. Load & Process the Zonal Flow
 # =============================================================================
