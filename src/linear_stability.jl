@@ -148,9 +148,15 @@ function linstab_meridional(m::QGModel, u_mean::Matrix{Float64}, k_vec::Abstract
     U_flat = vec(u_mean)
     Qy_flat = vec(qy_tot)
 
-    # Transform operators to 2D spectral space (Ny*Nz x Ny*Nz)
-    F_block = kron(I(nz), F_mat)
-    Finv_block = kron(I(nz), Finv_mat)
+    # Force a fully dense Identity matrix to prevent slow Sparse-Dense fallbacks
+    I_nz = Matrix{ComplexF64}(I, nz, nz)
+    F_block = kron(I_nz, F_mat)
+    Finv_block = kron(I_nz, Finv_mat)
+
+    println("Precomputing spectral convolution operators...")
+    # Precompute these OUTSIDE the k-loop (Massive Speedup!)
+    U_spec_op = F_block * Diagonal(ComplexF64.(U_flat)) * Finv_block
+    Qy_spec_op = F_block * Diagonal(ComplexF64.(Qy_flat)) * Finv_block
 
     # 4. Loop over zonal wavenumbers k
     for i in 1:nk
@@ -192,10 +198,6 @@ function linstab_meridional(m::QGModel, u_mean::Matrix{Float64}, k_vec::Abstract
         end
 
         L_inv_spec = inv(L_spec)
-
-        # Convert physical diagonal multiplication into spectral convolution matrices
-        U_spec_op = F_block * Diagonal(U_flat) * Finv_block
-        Qy_spec_op = F_block * Diagonal(Qy_flat) * Finv_block
 
         # Build system matrix M = k * L^-1 * U * L + k * L^-1 * Qy
         M = k .* (L_inv_spec * U_spec_op * L_spec) .+ k .* (L_inv_spec * Qy_spec_op)
