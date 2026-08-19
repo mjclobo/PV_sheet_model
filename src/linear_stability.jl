@@ -165,8 +165,12 @@ function linstab_meridional(m::QGModel, u_mean::Matrix{Float64}, k_vec::Abstract
             continue
         end
 
-        # Build block-diagonal L matrix in y-spectral space (dim_tot x dim_tot)
+        println("  -> Solving wavenumber $i of $nk...")
+
+        # Pre-allocate BOTH the matrix and its inverse
         L_spec = zeros(ComplexF64, dim_tot, dim_tot)
+        L_inv_spec = zeros(ComplexF64, dim_tot, dim_tot)
+        
         for j in 1:ny
             l = l_vec[j]
             kh = sqrt(k^2 + l^2)
@@ -189,20 +193,22 @@ function linstab_meridional(m::QGModel, u_mean::Matrix{Float64}, k_vec::Abstract
             end
             L_Nz[nz, nz-1] = b_coef[nz-1]; L_Nz[nz, nz] = -a_coef[nz-1]
 
-            # Map Nz x Nz matrix into the global (Ny*Nz x Ny*Nz) block structure
+            # ONLY INVERT THE TINY 3x3 or 4x4 MATRIX! (Massive Speedup)
+            L_Nz_inv = inv(L_Nz)
+
+            # Map Nz x Nz matrix and its inverse directly into the global block structure
             for z1 in 1:nz, z2 in 1:nz
                 idx1 = (z1 - 1) * ny + j
                 idx2 = (z2 - 1) * ny + j
                 L_spec[idx1, idx2] = L_Nz[z1, z2]
+                L_inv_spec[idx1, idx2] = L_Nz_inv[z1, z2]
             end
         end
-
-        L_inv_spec = inv(L_spec)
 
         # Build system matrix M = k * L^-1 * U * L + k * L^-1 * Qy
         M = k .* (L_inv_spec * U_spec_op * L_spec) .+ k .* (L_inv_spec * Qy_spec_op)
 
-        # 5. Solve Eigenvalues
+        # 5. Solve Eigenvalues (Now running on 1 clean thread!)
         F = eigen(M)
         vals = F.values
         vecs = F.vectors
