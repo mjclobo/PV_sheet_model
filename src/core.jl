@@ -80,22 +80,37 @@ function FSS_Model(nz::Int, n::Int, a::Float64, dt::Float64,
     l_max = (n / 3) * (2π / a)
     dealias_mask = @. (abs(k) < k_max) & (abs(l) < l_max)
 
-    # 2. Background state setup
-    Ub = sum(Sx .* H[1:nz-1])
-    Vb = sum(Sy .* H[1:nz-1])
+    # 2. Generalized Background State Setup (Arbitrary Nz)
+    u_bg = zeros(Float64, nz)
+    v_bg = zeros(Float64, nz)
     
-    u_bg = [Ub, Ub - Sx[1]*H[1], Ub - Sx[1]*H[1] - Sx[2]*H[2], 0.0]
-    v_bg = [Vb, Vb - Sy[1]*H[1], Vb - Sy[1]*H[1] - Sy[2]*H[2], 0.0]
+    u_bg[1] = sum(Sx .* H)
+    v_bg[1] = sum(Sy .* H)
     
-    qx = [-f^2 * Sy[1] / N[1]^2,
-           f^2 * (Sy[1] / N[1]^2 - Sy[2] / N[2]^2),
-           f^2 * (Sy[2] / N[2]^2 - Sy[3] / N[3]^2),
-           f^2 * Sy[3] / N[3]^2 + f * sx]
-          
-    qy = [ f^2 * Sx[1] / N[1]^2,
-          -f^2 * (Sx[1] / N[1]^2 - Sx[2] / N[2]^2),
-          -f^2 * (Sx[2] / N[2]^2 - Sx[3] / N[3]^2),
-          -f^2 * Sx[3] / N[3]^2 + f * sy]
+    for i in 2:nz
+        u_bg[i] = u_bg[i-1] - Sx[i-1] * H[i-1]
+        v_bg[i] = v_bg[i-1] - Sy[i-1] * H[i-1]
+    end
+    # Ensure exact 0.0 at the bottom to clear floating point dust
+    u_bg[nz] = 0.0
+    v_bg[nz] = 0.0
+    
+    qx = zeros(Float64, nz)
+    qy = zeros(Float64, nz)
+    
+    # Top sheet PV gradients
+    qx[1] = -f^2 * Sy[1] / N[1]^2
+    qy[1] =  f^2 * Sx[1] / N[1]^2
+    
+    # Interior sheets PV gradients
+    for i in 2:nz-1
+        qx[i] = f^2 * (Sy[i-1] / N[i-1]^2 - Sy[i] / N[i]^2)
+        qy[i] = -f^2 * (Sx[i-1] / N[i-1]^2 - Sx[i] / N[i]^2)
+    end
+    
+    # Bottom sheet PV gradients + Topography (sx, sy)
+    qx[nz] = f^2 * Sy[nz-1] / N[nz-1]^2 + f * sx
+    qy[nz] = -f^2 * Sx[nz-1] / N[nz-1]^2 + f * sy
 
     # Initialize default physics parameters
     rdrag = zeros(Float64, nz)
@@ -120,8 +135,8 @@ function FSS_Model(nz::Int, n::Int, a::Float64, dt::Float64,
     plan_f = plan_rfft(phys_dummy, (1, 2), flags=FFTW.MEASURE)
     plan_i = plan_irfft(q, n, (1, 2), flags=FFTW.MEASURE)
     
-    # 5. Inversion Matrix Setup (N/2+1, N, Nz, Nz)
-    L = build_L_matrix(kh, f, N, H, length(k_vec), length(l_vec))
+    # 5. Inversion Matrix Setup
+    L = build_L_matrix(kh, f, N, H, nz, length(k_vec), length(l_vec))
     L_inv = zeros(ComplexF64, length(k_vec), length(l_vec), nz, nz)
     for i in 1:length(k_vec), j in 1:length(l_vec)
         if kh[i, j, 1] > 0
@@ -140,21 +155,38 @@ function FSS_Model(nz::Int, n::Int, a::Float64, dt::Float64,
                    plan_f, plan_i)
 end
 
-function build_L_matrix(kh, f, N, H, nk, nl)
-    L = zeros(ComplexF64, nk, nl, 4, 4)
+function build_L_matrix(kh, f, N, H, nz, nk, nl)
+    L = zeros(ComplexF64, nk, nl, nz, nz)
+    
+    # Pre-allocate coefficient arrays
+    a_coef = zeros(Float64, nz-1)
+    b_coef = zeros(Float64, nz-1)
+    
     for i in 1:nk, j in 1:nl
         kh_val = kh[i, j, 1]
         if kh_val == 0 continue end
-        mu = N .* kh_val .* H[1:3] ./ f
         
-        a1 = (f * kh_val / (N[1] * tanh(mu[1]))); b1 = (f * kh_val / (N[1] * sinh(mu[1])))
-        a2 = (f * kh_val / (N[2] * tanh(mu[2]))); b2 = (f * kh_val / (N[2] * sinh(mu[2])))
-        a3 = (f * kh_val / (N[3] * tanh(mu[3]))); b3 = (f * kh_val / (N[3] * sinh(mu[3])))
+        # Calculate coefficients for each layer
+        for k in 1:nz-1
+            mu = N[k] * kh_val * H[k] / f
+            a_coef[k] = (f * kh_val) / (N[k] * tanh(mu))
+            b_coef[k] = (f * kh_val) / (N[k] * sinh(mu))
+        end
         
-        L[i, j, 1, 1] = -a1;       L[i, j, 1, 2] = +b1
-        L[i, j, 2, 1] = +b1;       L[i, j, 2, 2] = -(a1 + a2); L[i, j, 2, 3] = +b2
-        L[i, j, 3, 2] = +b2;       L[i, j, 3, 3] = -(a2 + a3); L[i, j, 3, 4] = +b3
-        L[i, j, 4, 3] = +b3;       L[i, j, 4, 4] = -a3
+        # Top boundary
+        L[i, j, 1, 1] = -a_coef[1]
+        L[i, j, 1, 2] = b_coef[1]
+        
+        # Interior tridiagonal elements
+        for k in 2:nz-1
+            L[i, j, k, k-1] = b_coef[k-1]
+            L[i, j, k, k]   = -(a_coef[k-1] + a_coef[k])
+            L[i, j, k, k+1] = b_coef[k]
+        end
+        
+        # Bottom boundary
+        L[i, j, nz, nz-1] = b_coef[nz-1]
+        L[i, j, nz, nz]   = -a_coef[nz-1]
     end
     return L
 end
@@ -196,20 +228,7 @@ end
 # =============================================================================
 # 3. Core Physics: RHS and Stepping (Vectorized Matrix Operations)
 # =============================================================================
-#=
-function invert_pv!(m::QGModel, q_in)
-    fill!(m.p, 0.0)
-    nk = size(q_in, 1)
-    nl = size(q_in, 2)
-    for j in 1:nl, i in 1:nk
-        if m.kh[i, j, 1] > 0
-            for z1 in 1:m.nz, z2 in 1:m.nz
-                m.p[i, j, z1] += m.L_inv[i, j, z1, z2] * q_in[i, j, z2]
-            end
-        end
-    end
-end
-=#
+
 function invert_pv!(m::QGModel, q_in)
     fill!(m.p, 0.0)
     nk = size(q_in, 1)
@@ -259,44 +278,12 @@ function jacobian!(m::QGModel, A, B)
     @. m.rhs_buf = m.rhs_buf * m.dealias_mask
 end
 
-#=
-"""
-    advrhs!(rhs_out, q_in, m::QGModel)
-
-Calculates the RHS of the QG equation using matrix operations.
-"""
-function advrhs!(rhs_out, q_in, m::QGModel)
-    invert_pv!(m, q_in)
-    jacobian!(m, m.p, q_in)
-
-    # Reshape 1D background profiles to (1, 1, Nz) for 3D matrix broadcasting
-    u_3d     = reshape(m.u, 1, 1, :)
-    v_3d     = reshape(m.v, 1, 1, :)
-    qx_3d    = reshape(m.qx, 1, 1, :)
-    qy_3d    = reshape(m.qy, 1, 1, :)
-    rdrag_3d = reshape(m.rdrag, 1, 1, :)
-
-    # Fully vectorized RHS calculation
-    @. rhs_out = -m.rhs_buf - 
-                 1im * (m.k * u_3d + m.l * v_3d) * q_in - 
-                 1im * (m.k * qy_3d - m.l * qx_3d) * m.p + 
-                 rdrag_3d * (m.kh^2) * m.p
-
-    # Anchor domain-mean mode
-    rhs_out[1, 1, :] .= 0.0 + 0.0im
-
-    # Apply 2/3 dealiasing mask to complete RHS
-    @. rhs_out = rhs_out * m.dealias_mask
-
-    # rhs_out .= zeros(size(rhs_out))
-end
-=#
 
 function advrhs!(rhs_out, q_in, m::QGModel; Cd::Float64 = 2.5e-3)
     invert_pv!(m, q_in)
     jacobian!(m, m.p, q_in)
 
-    # Reshape 1D background profiles for 3D broadcasting
+    # Reshape 1D background profiles for 3D broadcasting (works for arbitrary Nz)
     u_3d  = reshape(m.u, 1, 1, :)
     v_3d  = reshape(m.v, 1, 1, :)
     qx_3d = reshape(m.qx, 1, 1, :)
@@ -319,7 +306,6 @@ function advrhs!(rhs_out, q_in, m::QGModel; Cd::Float64 = 2.5e-3)
     # Apply 2/3 dealiasing mask to complete RHS
     @. rhs_out = rhs_out * m.dealias_mask
 end
-
 
 
 """
@@ -387,41 +373,8 @@ function timestep!(m::QGModel)
 end
 
 
-#=
-"""
-    double_resolution!(new_model::QGModel, old_model::QGModel)
-"""
-function double_resolution!(new_model::QGModel, old_model::QGModel)
-    old_n = old_model.n
-    new_n = new_model.n
-
-    if new_n != old_n * 2
-        error("new_model must have exactly twice the grid size of old_model.")
-    end
-
-    half_old = div(old_n, 2)
-    old_nk = div(old_n, 2) + 1
-
-    fill!(new_model.q, 0.0)
-
-    # Matrix slice assignment matching (N/2+1, N, Nz) layout
-    new_model.q[1:old_nk, 1:half_old, :] .= old_model.q[:, 1:half_old, :]
-    new_model.q[1:old_nk, new_n - half_old + 1:new_n, :] .= old_model.q[:, half_old + 1:old_n, :]
-
-    new_model.q .*= 4.0
-    new_model.clock = old_model.clock
-
-    return new_model
-end
-=#
-
-
-
 """
     load_checkpoint!(model::QGModel, filepath::String)
-
-Loads a saved simulation state from a .jld2 checkpoint file into `model`.
-Automatically detects whether to load at same resolution or interpolate to double resolution.
 """
 function load_checkpoint!(model::QGModel, filepath::String)
     if !isfile(filepath)
@@ -519,13 +472,11 @@ function simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::I
     for step in 1:nsteps
         timestep!(model)
 
-	# Type-Stable Tracer Step ---
+        # Type-Stable Tracer Step ---
         advance_tracer!(tracer, model)
 
-        #for diag in diagnostics
-        #    compute!(diag, model)
-        #end
-	foreach(diag -> compute!(diag, model), diags)
+        # Apply diagnostics correctly using the tuple passed as an argument
+        foreach(diag -> compute!(diag, model), diagnostics)
 
         if step % log_every == 0
             has_nans = screenlog(model, start_time)
@@ -538,3 +489,5 @@ function simulate!(model::QGModel, nsteps::Int, diagnostics::Tuple; log_every::I
     end
     println("Simulation ended.")
 end
+
+

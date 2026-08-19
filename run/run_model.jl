@@ -187,6 +187,7 @@ tracer = init_tracer(model, κ=10.0, Γ=1.0)
 ndays  = 10.0 # 1500.0  
 nsteps = round(Int, ndays * 24 * 3600 / dt)
 
+#=
 PyPlot.pygui(false)
 
 simulate!(model, nsteps, diags, log_every=150, tracer=nothing) #tracer)
@@ -222,4 +223,5 @@ println("Saved model checkpoint to: ", checkpoint_file)
 
 println("Run finished")
 
+=#
 
