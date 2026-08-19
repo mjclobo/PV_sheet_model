@@ -120,10 +120,14 @@ function linstab_meridional(m::QGModel, u_mean::Matrix{Float64}, k_vec::Abstract
     a_coef = zeros(Float64, nz-1)
     b_coef = zeros(Float64, nz-1)
 
+
     # 1. Build 1D Fourier Transform Matrices along y (Ny x Ny)
-    F_1d = plan_fft(zeros(ComplexF64, ny))
-    F_mat = F_1d \ I(ny)   # Forward DFT matrix
-    Finv_mat = F_1d * I(ny) # Inverse DFT matrix
+    # Explicitly create a fully-realized ComplexF64 Identity Matrix
+    I_mat = Matrix{ComplexF64}(I, ny, ny)
+    
+    # Apply FFT along the columns (dim 1) to build the operator matrices
+    F_mat = fft(I_mat, 1)      # Forward DFT matrix
+    Finv_mat = ifft(I_mat, 1)  # Inverse DFT matrix
 
     # 2. Compute background PV gradient profile \bar{\Theta}_y(y, z)
     # \bar{\Theta}_y = Q_y_background + d2U/dy2 (in spectral space)
