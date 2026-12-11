@@ -2,7 +2,6 @@
 include(src_dir * "core.jl")
 include(src_dir * "linear_stability.jl")
 
-
 using StaticArrays
 using JLD2
 using PyPlot
@@ -32,6 +31,7 @@ function compute!(diag::CoreStatsTracker, m::QGModel)
     if should_update(diag.frequency, m.clock, m.dt)
         invert_pv!(m, m.q)
         
+        # This was already perfectly generalized to m.nz!
         eke_layer = zeros(Float64, m.nz)
         nk = size(m.p, 1) # N/2 + 1
         nl = size(m.p, 2) # N
@@ -41,12 +41,10 @@ function compute!(diag::CoreStatsTracker, m::QGModel)
                 k2 = m.kh[k, l, 1]^2
                 if k2 > 0
                     mag_sq = abs2(m.p[k, l, z]) * k2 * 0.5
-                    # Apply symmetry factor for real FFT along Dim 1 (k)
                     factor = (k == 1 || k == nk) ? 1.0 : 2.0
                     eke_layer[z] += mag_sq * factor
                 end
             end
-            # Normalize by physical grid size squared
             eke_layer[z] /= (m.n^2)^2
         end
         
@@ -61,52 +59,92 @@ end
 safesinh(x) = sinh(clamp(x, -700.0, 700.0))
 safecosh(x) = cosh(clamp(x, -700.0, 700.0))
 
-function solve_green_6x6(layer_zp, zp, m1, m2, m3, z_sheets, d2, H_total, f)
-    m1_s = m1 == 0 ? 1e-10 : m1
-    m2_s = m2 == 0 ? 1e-10 : m2
-    m3_s = m3 == 0 ? 1e-10 : m3
+function solve_green(nz, layer_zp, zp, m_vec, z_sheets, d2, H_total, f)
+    if nz == 4
+        # --- ORIGINAL 4-SHEET (6x6) SOLVER ---
+        m1_s = m_vec[1] == 0 ? 1e-10 : m_vec[1]
+        m2_s = m_vec[2] == 0 ? 1e-10 : m_vec[2]
+        m3_s = m_vec[3] == 0 ? 1e-10 : m_vec[3]
 
-    LHS = @MMatrix zeros(ComplexF64, 6, 6)
-    RHS = @MVector zeros(ComplexF64, 6)
+        LHS = @MMatrix zeros(ComplexF64, 6, 6)
+        RHS = @MVector zeros(ComplexF64, 6)
 
-    if layer_zp == 0 
-        LHS[1, 1] = safesinh(m1_s * zp); LHS[1, 2] = -safesinh(m1_s * (zp - z_sheets[2])); LHS[1, 3] = -safecosh(m1_s * (zp - z_sheets[2]))
-        LHS[2, 1] = m1_s * safecosh(m1_s * zp); LHS[2, 2] = -m1_s * safecosh(m1_s * (zp - z_sheets[2])); LHS[2, 3] = -m1_s * safesinh(m1_s * (zp - z_sheets[2]))
-        RHS[2]    = 1.0 / (f^2)
-        LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m2_s * d2); LHS[3, 5] = -safecosh(m2_s * d2)
-        LHS[4, 2] = m1_s; LHS[4, 4] = -m2_s * safecosh(m2_s * d2); LHS[4, 5] = -m2_s * safesinh(m2_s * d2)
-        LHS[5, 5] = 1.0; LHS[5, 6] = -safesinh(m3_s * (z_sheets[3] + H_total))
-        LHS[6, 4] = m2_s; LHS[6, 6] = -m3_s * safecosh(m3_s * (z_sheets[3] + H_total))
-    
-    elseif layer_zp == 1
-        LHS[1, 1] = safesinh(m1_s * z_sheets[2]); LHS[1, 2] = -safesinh(m2_s * (z_sheets[2] - zp)); LHS[1, 3] = -safecosh(m2_s * (z_sheets[2] - zp))
-        LHS[2, 1] = m1_s * safecosh(m1_s * z_sheets[2]); LHS[2, 2] = -m2_s * safecosh(m2_s * (z_sheets[2] - zp)); LHS[2, 3] = -m2_s * safesinh(m2_s * (z_sheets[2] - zp))
-        LHS[3, 3] = 1.0; LHS[3, 5] = -1.0
-        LHS[4, 2] = m2_s; LHS[4, 4] = -m2_s
-        RHS[4]    = 1.0 / (f^2)
-        LHS[5, 4] = safesinh(m2_s * (z_sheets[3] - zp)); LHS[5, 5] = safecosh(m2_s * (z_sheets[3] - zp)); LHS[5, 6] = -safesinh(m3_s * (z_sheets[3] + H_total))
-        LHS[6, 4] = m2_s * safecosh(m2_s * (z_sheets[3] - zp)); LHS[6, 5] = m2_s * safesinh(m2_s * (z_sheets[3] - zp)); LHS[6, 6] = -m3_s * safecosh(m3_s * (z_sheets[3] + H_total))
-    
-    elseif layer_zp == 2
-        LHS[1, 1] = safesinh(m1_s * z_sheets[2]); LHS[1, 2] = -safesinh(m2_s * d2); LHS[1, 3] = -safecosh(m2_s * d2)
-        LHS[2, 1] = m1_s * safecosh(m1_s * z_sheets[2]); LHS[2, 2] = -m2_s * safecosh(m2_s * d2); LHS[2, 3] = -m2_s * safesinh(m2_s * d2)
-        LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m3_s * (z_sheets[3] - zp)); LHS[3, 5] = -safecosh(m3_s * (z_sheets[3] - zp))
-        LHS[4, 2] = m2_s; LHS[4, 4] = -m3_s * safecosh(m3_s * (z_sheets[3] - zp)); LHS[4, 5] = -m3_s * safesinh(m3_s * (z_sheets[3] - zp))
-        LHS[5, 5] = 1.0; LHS[5, 6] = -safesinh(m3_s * (zp + H_total))
-        LHS[6, 4] = m3_s; LHS[6, 6] = -m3_s * safecosh(m3_s * (zp + H_total))
-        RHS[6]    = 1.0 / (f^2)
-    end
-
-    for i in 1:6
-        row_max = maximum(abs.(LHS[i, :]))
-        if row_max > 0
-            LHS[i, :] ./= row_max
-            RHS[i] /= row_max
+        if layer_zp == 0 
+            LHS[1, 1] = safesinh(m1_s * zp); LHS[1, 2] = -safesinh(m1_s * (zp - z_sheets[2])); LHS[1, 3] = -safecosh(m1_s * (zp - z_sheets[2]))
+            LHS[2, 1] = m1_s * safecosh(m1_s * zp); LHS[2, 2] = -m1_s * safecosh(m1_s * (zp - z_sheets[2])); LHS[2, 3] = -m1_s * safesinh(m1_s * (zp - z_sheets[2]))
+            RHS[2]    = 1.0 / (f^2)
+            LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m2_s * d2); LHS[3, 5] = -safecosh(m2_s * d2)
+            LHS[4, 2] = m1_s; LHS[4, 4] = -m2_s * safecosh(m2_s * d2); LHS[4, 5] = -m2_s * safesinh(m2_s * d2)
+            LHS[5, 5] = 1.0; LHS[5, 6] = -safesinh(m3_s * (z_sheets[3] + H_total))
+            LHS[6, 4] = m2_s; LHS[6, 6] = -m3_s * safecosh(m3_s * (z_sheets[3] + H_total))
+        elseif layer_zp == 1
+            LHS[1, 1] = safesinh(m1_s * z_sheets[2]); LHS[1, 2] = -safesinh(m2_s * (z_sheets[2] - zp)); LHS[1, 3] = -safecosh(m2_s * (z_sheets[2] - zp))
+            LHS[2, 1] = m1_s * safecosh(m1_s * z_sheets[2]); LHS[2, 2] = -m2_s * safecosh(m2_s * (z_sheets[2] - zp)); LHS[2, 3] = -m2_s * safesinh(m2_s * (z_sheets[2] - zp))
+            LHS[3, 3] = 1.0; LHS[3, 5] = -1.0
+            LHS[4, 2] = m2_s; LHS[4, 4] = -m2_s
+            RHS[4]    = 1.0 / (f^2)
+            LHS[5, 4] = safesinh(m2_s * (z_sheets[3] - zp)); LHS[5, 5] = safecosh(m2_s * (z_sheets[3] - zp)); LHS[5, 6] = -safesinh(m3_s * (z_sheets[3] + H_total))
+            LHS[6, 4] = m2_s * safecosh(m2_s * (z_sheets[3] - zp)); LHS[6, 5] = m2_s * safesinh(m2_s * (z_sheets[3] - zp)); LHS[6, 6] = -m3_s * safecosh(m3_s * (z_sheets[3] + H_total))
+        elseif layer_zp == 2
+            LHS[1, 1] = safesinh(m1_s * z_sheets[2]); LHS[1, 2] = -safesinh(m2_s * d2); LHS[1, 3] = -safecosh(m2_s * d2)
+            LHS[2, 1] = m1_s * safecosh(m1_s * z_sheets[2]); LHS[2, 2] = -m2_s * safecosh(m2_s * d2); LHS[2, 3] = -m2_s * safesinh(m2_s * d2)
+            LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m3_s * (z_sheets[3] - zp)); LHS[3, 5] = -safecosh(m3_s * (z_sheets[3] - zp))
+            LHS[4, 2] = m2_s; LHS[4, 4] = -m3_s * safecosh(m3_s * (z_sheets[3] - zp)); LHS[4, 5] = -m3_s * safesinh(m3_s * (z_sheets[3] - zp))
+            LHS[5, 5] = 1.0; LHS[5, 6] = -safesinh(m3_s * (zp + H_total))
+            LHS[6, 4] = m3_s; LHS[6, 6] = -m3_s * safecosh(m3_s * (zp + H_total))
+            RHS[6]    = 1.0 / (f^2)
         end
-    end
 
-    return SMatrix{6,6}(LHS) \ SVector{6}(RHS)
+        for i in 1:6
+            row_max = maximum(abs.(LHS[i, :]))
+            if row_max > 0
+                LHS[i, :] ./= row_max
+                RHS[i] /= row_max
+            end
+        end
+        return SMatrix{6,6}(LHS) \ SVector{6}(RHS)
+
+    elseif nz == 3
+        # --- NEW 3-SHEET (4x4) SOLVER ---
+        m1_s = m_vec[1] == 0 ? 1e-10 : m_vec[1]
+        m2_s = m_vec[2] == 0 ? 1e-10 : m_vec[2]
+
+        LHS = @MMatrix zeros(ComplexF64, 4, 4)
+        RHS = @MVector zeros(ComplexF64, 4)
+
+        if layer_zp == 0 
+            # Source in Layer 1
+            LHS[1, 1] = safesinh(m1_s * zp); LHS[1, 2] = -safesinh(m1_s * (zp - z_sheets[2])); LHS[1, 3] = -safecosh(m1_s * (zp - z_sheets[2]))
+            LHS[2, 1] = m1_s * safecosh(m1_s * zp); LHS[2, 2] = -m1_s * safecosh(m1_s * (zp - z_sheets[2])); LHS[2, 3] = -m1_s * safesinh(m1_s * (zp - z_sheets[2]))
+            RHS[2]    = 1.0 / (f^2)
+            LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m2_s * (z_sheets[2] + H_total))
+            LHS[4, 2] = m1_s; LHS[4, 4] = -m2_s * safecosh(m2_s * (z_sheets[2] + H_total))
+        elseif layer_zp == 1
+            # Source in Layer 2
+            LHS[1, 1] = safesinh(m1_s * z_sheets[2]); LHS[1, 2] = -safesinh(m2_s * (z_sheets[2] - zp)); LHS[1, 3] = -safecosh(m2_s * (z_sheets[2] - zp))
+            LHS[2, 1] = m1_s * safecosh(m1_s * z_sheets[2]); LHS[2, 2] = -m2_s * safecosh(m2_s * (z_sheets[2] - zp)); LHS[2, 3] = -m2_s * safesinh(m2_s * (z_sheets[2] - zp))
+            LHS[3, 3] = 1.0; LHS[3, 4] = -safesinh(m2_s * (zp + H_total))
+            LHS[4, 2] = m2_s; LHS[4, 4] = -m2_s * safecosh(m2_s * (zp + H_total))
+            RHS[4]    = 1.0 / (f^2)
+        end
+
+        for i in 1:4
+            row_max = maximum(abs.(LHS[i, :]))
+            if row_max > 0
+                LHS[i, :] ./= row_max
+                RHS[i] /= row_max
+            end
+        end
+        
+        # Pad back to length 6 with zeros so the struct layout and eval_green function remain identical
+        res = SMatrix{4,4}(LHS) \ SVector{4}(RHS)
+        return SVector{6, ComplexF64}(res[1], res[2], res[3], res[4], 0.0+0.0im, 0.0+0.0im)
+
+    else
+        error("Diagnostics currently only support 3 or 4 sheet configurations (m.nz = 3 or 4).")
+    end
 end
+
 
 # =============================================================================
 # Full Continuous Unified QG Budgets & Omega Equation
@@ -136,6 +174,7 @@ function UnifiedQGBudgets(freq::Float64, z_targets::Vector{Float64}, n::Int; n_q
     UnifiedQGBudgets(freq, 0, z_targets, n_quad, arrays..., zeros(Float64, M))
 end
 
+
 function get_psi_z(m::QGModel, p_spec, z_val::Float64, layer::Int, k_idx::Int, l_idx::Int)
     kh = m.kh[k_idx, l_idx, 1]
     m_eff = kh * m.N[layer] / m.f
@@ -161,46 +200,72 @@ function get_psi_z(m::QGModel, p_spec, z_val::Float64, layer::Int, k_idx::Int, l
     return psi_top * r_top + psi_bot * r_bot, psi_top * r_d_top - psi_bot * r_d_bot
 end
 
-function eval_green(coefs, zt, zp, layer_zp, m1, m2, m3, z_sheets, H_total)
+function eval_green(nz, coefs, zt, zp, layer_zp, m_vec, z_sheets, H_total)
     G_val = 0.0 + 0.0im; dG_dz = 0.0 + 0.0im
     
-    if layer_zp == 0
-        if zt > zp
-            G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
-        elseif zt >= z_sheets[2]
-            G_val = coefs[2] * safesinh(m1 * (zt - z_sheets[2])) + coefs[3] * safecosh(m1 * (zt - z_sheets[2]))
-            dG_dz = coefs[2] * m1 * safecosh(m1 * (zt - z_sheets[2])) + coefs[3] * m1 * safesinh(m1 * (zt - z_sheets[2]))
-        elseif zt >= z_sheets[3]
-            G_val = coefs[4] * safesinh(m2 * (zt - z_sheets[3])) + coefs[5] * safecosh(m2 * (zt - z_sheets[3]))
-            dG_dz = coefs[4] * m2 * safecosh(m2 * (zt - z_sheets[3])) + coefs[5] * m2 * safesinh(m2 * (zt - z_sheets[3]))
-        else
-            G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
+    if nz == 4
+        m1, m2, m3 = m_vec[1], m_vec[2], m_vec[3]
+        if layer_zp == 0
+            if zt > zp
+                G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
+            elseif zt >= z_sheets[2]
+                G_val = coefs[2] * safesinh(m1 * (zt - z_sheets[2])) + coefs[3] * safecosh(m1 * (zt - z_sheets[2]))
+                dG_dz = coefs[2] * m1 * safecosh(m1 * (zt - z_sheets[2])) + coefs[3] * m1 * safesinh(m1 * (zt - z_sheets[2]))
+            elseif zt >= z_sheets[3]
+                G_val = coefs[4] * safesinh(m2 * (zt - z_sheets[3])) + coefs[5] * safecosh(m2 * (zt - z_sheets[3]))
+                dG_dz = coefs[4] * m2 * safecosh(m2 * (zt - z_sheets[3])) + coefs[5] * m2 * safesinh(m2 * (zt - z_sheets[3]))
+            else
+                G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
+            end
+        elseif layer_zp == 1
+            if zt >= z_sheets[2]
+                G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
+            elseif zt > zp
+                G_val = coefs[2] * safesinh(m2 * (zt - zp)) + coefs[3] * safecosh(m2 * (zt - zp))
+                dG_dz = coefs[2] * m2 * safecosh(m2 * (zt - zp)) + coefs[3] * m2 * safesinh(m2 * (zt - zp))
+            elseif zt >= z_sheets[3]
+                G_val = coefs[4] * safesinh(m2 * (zt - zp)) + coefs[5] * safecosh(m2 * (zt - zp))
+                dG_dz = coefs[4] * m2 * safecosh(m2 * (zt - zp)) + coefs[5] * m2 * safesinh(m2 * (zt - zp))
+            else
+                G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
+            end
+        elseif layer_zp == 2
+            if zt >= z_sheets[2]
+                G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
+            elseif zt >= z_sheets[3]
+                G_val = coefs[2] * safesinh(m2 * (zt - z_sheets[3])) + coefs[3] * safecosh(m2 * (zt - z_sheets[3]))
+                dG_dz = coefs[2] * m2 * safecosh(m2 * (zt - z_sheets[3])) + coefs[3] * m2 * safesinh(m2 * (zt - z_sheets[3]))
+            elseif zt > zp
+                G_val = coefs[4] * safesinh(m3 * (zt - zp)) + coefs[5] * safecosh(m3 * (zt - zp))
+                dG_dz = coefs[4] * m3 * safecosh(m3 * (zt - zp)) + coefs[5] * m3 * safesinh(m3 * (zt - zp))
+            else
+                G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
+            end
         end
-    elseif layer_zp == 1
-        if zt >= z_sheets[2]
-            G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
-        elseif zt > zp
-            G_val = coefs[2] * safesinh(m2 * (zt - zp)) + coefs[3] * safecosh(m2 * (zt - zp))
-            dG_dz = coefs[2] * m2 * safecosh(m2 * (zt - zp)) + coefs[3] * m2 * safesinh(m2 * (zt - zp))
-        elseif zt >= z_sheets[3]
-            G_val = coefs[4] * safesinh(m2 * (zt - zp)) + coefs[5] * safecosh(m2 * (zt - zp))
-            dG_dz = coefs[4] * m2 * safecosh(m2 * (zt - zp)) + coefs[5] * m2 * safesinh(m2 * (zt - zp))
-        else
-            G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
-        end
-    elseif layer_zp == 2
-        if zt >= z_sheets[2]
-            G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
-        elseif zt >= z_sheets[3]
-            G_val = coefs[2] * safesinh(m2 * (zt - z_sheets[3])) + coefs[3] * safecosh(m2 * (zt - z_sheets[3]))
-            dG_dz = coefs[2] * m2 * safecosh(m2 * (zt - z_sheets[3])) + coefs[3] * m2 * safesinh(m2 * (zt - z_sheets[3]))
-        elseif zt > zp
-            G_val = coefs[4] * safesinh(m3 * (zt - zp)) + coefs[5] * safecosh(m3 * (zt - zp))
-            dG_dz = coefs[4] * m3 * safecosh(m3 * (zt - zp)) + coefs[5] * m3 * safesinh(m3 * (zt - zp))
-        else
-            G_val = coefs[6] * safesinh(m3 * (zt + H_total)); dG_dz = coefs[6] * m3 * safecosh(m3 * (zt + H_total))
+
+    elseif nz == 3
+        m1, m2 = m_vec[1], m_vec[2]
+        if layer_zp == 0
+            if zt > zp
+                G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
+            elseif zt >= z_sheets[2]
+                G_val = coefs[2] * safesinh(m1 * (zt - z_sheets[2])) + coefs[3] * safecosh(m1 * (zt - z_sheets[2]))
+                dG_dz = coefs[2] * m1 * safecosh(m1 * (zt - z_sheets[2])) + coefs[3] * m1 * safesinh(m1 * (zt - z_sheets[2]))
+            else
+                G_val = coefs[4] * safesinh(m2 * (zt + H_total)); dG_dz = coefs[4] * m2 * safecosh(m2 * (zt + H_total))
+            end
+        elseif layer_zp == 1
+            if zt >= z_sheets[2]
+                G_val = coefs[1] * safesinh(m1 * zt); dG_dz = coefs[1] * m1 * safecosh(m1 * zt)
+            elseif zt > zp
+                G_val = coefs[2] * safesinh(m2 * (zt - zp)) + coefs[3] * safecosh(m2 * (zt - zp))
+                dG_dz = coefs[2] * m2 * safecosh(m2 * (zt - zp)) + coefs[3] * m2 * safesinh(m2 * (zt - zp))
+            else
+                G_val = coefs[4] * safesinh(m2 * (zt + H_total)); dG_dz = coefs[4] * m2 * safecosh(m2 * (zt + H_total))
+            end
         end
     end
+
     return G_val, dG_dz
 end
 
@@ -208,12 +273,16 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
     if !should_update(diag.frequency, m.clock, m.dt) return end
     invert_pv!(m, m.q)
     
-    z_sheets = [0.0, -m.H[1], -m.H[1]-m.H[2], -sum(m.H[1:3])]
-    H_tot = sum(m.H[1:3])
+    # 1. Setup Z-sheets dynamically based on Nz
+    z_sheets = zeros(Float64, m.nz)
+    for i in 2:m.nz
+        z_sheets[i] = z_sheets[i-1] - m.H[i-1]
+    end
+    H_tot = sum(m.H[1:m.nz-1])
     
-    # 1. Setup Quadrature Nodes
+    # 2. Setup Quadrature Nodes
     z_primes = Float64[]; weights = Float64[]; layer_ids = Int[]
-    for l in 1:3
+    for l in 1:m.nz-1
         nodes = range(z_sheets[l+1], stop=z_sheets[l], length=diag.n_quad)
         dw = step(nodes)
         w_layer = fill(dw, diag.n_quad)
@@ -227,11 +296,11 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
     nk = div(m.n, 2) + 1
     nl = m.n
     
-    # 2. Allocate spectrum containers for w (nk, nl, n_targets)
+    # 3. Allocate spectrum containers for w (nk, nl, n_targets)
     w_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
     dwdz_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
     
-    # 3. CONVOLUTION INTEGRAL
+    # 4. CONVOLUTION INTEGRAL
     for (idx, zp) in enumerate(z_primes)
         l_zp = layer_ids[idx]
         w_zp = weights[idx]
@@ -288,19 +357,24 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
             if kh == 0.0 continue end
             
             forcing = -2.0 * (1im * m.k[k, 1, 1] * m.qtmp[k, l, 1] + 1im * m.l[1, l, 1] * m.qtmp[k, l, 2])
-            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
             
-            coefs = solve_green_6x6(l_zp, zp, m1, m2, m3, z_sheets, z_sheets[2]-z_sheets[3], H_tot, m.f)
+            m_vec = zeros(Float64, 3)
+            for z in 1:m.nz-1
+                m_vec[z] = kh * m.N[z] / m.f
+            end
+            
+            d2_val = m.nz >= 3 ? m.H[2] : 0.0
+            coefs = solve_green(m.nz, l_zp, zp, m_vec, z_sheets, d2_val, H_tot, m.f)
             
             for (i, zt) in enumerate(diag.z_targets)
-                G_val, dG_dz = eval_green(coefs, zt, zp, l_zp, m1, m2, m3, z_sheets, H_tot)
+                G_val, dG_dz = eval_green(m.nz, coefs, zt, zp, l_zp, m_vec, z_sheets, H_tot)
                 w_spec[k, l, i] += G_val * forcing * w_zp
                 dwdz_spec[k, l, i] += dG_dz * forcing * w_zp
             end
         end
     end
     
-    # 4. Continuous WKB Topography
+    # 5. Continuous WKB Topography
     for l in 1:nl, k in 1:nk
         m.Axp[k, l, 1] = -1im * m.l[1, l, 1] * m.p[k, l, m.nz]
         m.Ayp[k, l, 1] =  1im * m.k[k, 1, 1] * m.p[k, l, m.nz]
@@ -328,15 +402,27 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
             kh = m.kh[k, l, 1]
             if kh == 0.0 continue end
             
-            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
-            decay = zt < z_sheets[3] ? m3 * (zt + H_tot) : (zt < z_sheets[2] ? m3*m.H[3] + m2*(zt - z_sheets[3]) : m3*m.H[3] + m2*m.H[2] + m1*(zt - z_sheets[2]))
-            total_decay = m3*m.H[3] + m2*m.H[2] + m1*m.H[1]
+            m_vec = zeros(Float64, 3)
+            for z in 1:m.nz-1
+                m_vec[z] = kh * m.N[z] / m.f
+            end
             
-            m_eff = zt >= z_sheets[2] ? m1 : (zt >= z_sheets[3] ? m2 : m3)
+            if m.nz == 4
+                m1, m2, m3 = m_vec[1], m_vec[2], m_vec[3]
+                decay = zt < z_sheets[3] ? m3 * (zt + H_tot) : (zt < z_sheets[2] ? m3*m.H[3] + m2*(zt - z_sheets[3]) : m3*m.H[3] + m2*m.H[2] + m1*(zt - z_sheets[2]))
+                total_decay = m3*m.H[3] + m2*m.H[2] + m1*m.H[1]
+                m_eff = zt >= z_sheets[2] ? m1 : (zt >= z_sheets[3] ? m2 : m3)
+            elseif m.nz == 3
+                m1, m2 = m_vec[1], m_vec[2]
+                decay = zt < z_sheets[2] ? m2 * (zt + H_tot) : m2*m.H[2] + m1*(zt - z_sheets[2])
+                total_decay = m2*m.H[2] + m1*m.H[1]
+                m_eff = zt >= z_sheets[2] ? m1 : m2
+            end
+            
             ratio = total_decay < 20.0 ? safesinh(total_decay - decay) / safesinh(total_decay) : exp(-decay)
             d_ratio = total_decay < 20.0 ? -m_eff * safecosh(total_decay - decay) / safesinh(total_decay) : -m_eff * exp(-decay)
             
-            if m1 == 0.0
+            if m_vec[1] == 0.0
                 ratio = -zt / H_tot; d_ratio = -1.0 / H_tot
             end
             
@@ -345,15 +431,21 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
         end
     end
     
-    # 5. ALLOCATE ALL 14 ENERGY BUDGETS
+    # 6. ALLOCATE ALL 14 ENERGY BUDGETS
     w_rms_step = zeros(Float64, length(diag.z_targets))
     
     for (i, zt) in enumerate(diag.z_targets)
-        layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        if m.nz == 4
+            layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        elseif m.nz == 3
+            layer = zt >= z_sheets[2] ? 1 : 2
+        end
+
         N2 = m.N[layer]^2
         
-        dU_dz = layer == 1 ? (m.u[1] - m.u[2]) / m.H[1] : (layer == 2 ? (m.u[2] - m.u[3]) / m.H[2] : m.u[3] / m.H[3])
-        dV_dz = layer == 1 ? (m.v[1] - m.v[2]) / m.H[1] : (layer == 2 ? (m.v[2] - m.v[3]) / m.H[2] : m.v[3] / m.H[3])
+        # Greatly simplified thanks to arbitrary m.nz generalized backgrounds in core.jl
+        dU_dz = (m.u[layer] - m.u[layer+1]) / m.H[layer]
+        dV_dz = (m.v[layer] - m.v[layer+1]) / m.H[layer]
         
         for l in 1:nl, k in 1:nk
             kh2 = m.kh[k, l, 1]^2
@@ -852,6 +944,130 @@ end
 
 
 # =============================================================================
+# State Saver (Episodic Checkpointing)
+# =============================================================================
+mutable struct StateSaver <: BaseDiagnostic
+    frequency::Float64
+    save_dir::String
+end
+
+function compute!(diag::StateSaver, m::QGModel)
+    if should_update(diag.frequency, m.clock, m.dt)
+        data_dir = joinpath(diag.save_dir, "data")
+        if !isdir(data_dir)
+            mkpath(data_dir)
+        end
+        
+        filepath = joinpath(data_dir, @sprintf("%015.0f.jld2", m.clock))
+        
+        q_state = m.q
+        clock_state = m.clock
+        @save filepath q=q_state clock=clock_state
+        println("Saved checkpoint to: ", filepath)
+    end
+end
+
+# =============================================================================
+# Snapshot Plotter
+# =============================================================================
+mutable struct SnapshotPlotter <: BaseDiagnostic
+    frequency::Float64
+    save_dir::String
+    tracker::CoreStatsTracker
+end
+
+function compute!(diag::SnapshotPlotter, m::QGModel)
+    if should_update(diag.frequency, m.clock, m.dt)
+        snap_dir = joinpath(diag.save_dir, "snapshots")
+        if !isdir(snap_dir)
+            mkpath(snap_dir)
+        end
+
+        # FIX: Copy m.q to m.qtmp first so plan_i does not destroy m.q!
+        m.qtmp .= m.q
+        mul!(m.u_phys, m.plan_i, m.qtmp)
+
+        qp = copy(m.u_phys)
+        max_q = maximum(abs.(qp), dims=(1, 2))[1, 1, :]
+
+        fig = figure(figsize=(14, 10), dpi=200)
+
+        # Transpose qp (qp[:, :, i]') so x is horizontal and y is vertical
+        for i in 1:min(4, m.nz)
+            ax = subplot(2, 4, i > 2 ? i+2 : i)
+            ax.imshow(qp[:, :, i]', origin="lower", cmap="bwr",
+                      vmin=-max_q[i], vmax=max_q[i])
+            ax.axis("off")
+            ax.set_title("q$(i) at day: $(round(m.clock/86400))")
+        end
+
+        # EKE Plot
+        ax_eke = subplot(1, 4, 3)
+        if !isempty(diag.tracker.t_history)
+            t_arr = diag.tracker.t_history ./ 86400.0
+            eke_mat = hcat(diag.tracker.eke_history...)'
+            for z in 1:m.nz
+                ax_eke.plot(t_arr, eke_mat[:, z], label="layer $z")
+            end
+        end
+        ax_eke.set_title("EKE")
+
+        # Zonal Flow Plot
+        ax_u = subplot(1, 4, 4)
+        if !isempty(diag.tracker.eke_history)
+            @. m.Axp = -1im * m.l * m.p
+
+            # FIX: Axp is a scratch buffer so it's safe for plan_i
+            mul!(m.u_phys, m.plan_i, m.Axp)
+            u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
+
+            y_coords = 1:m.n
+            for z in 1:m.nz
+                ax_u.plot(u_zm[:, z], y_coords, label="layer $z")
+            end
+        end
+        ax_u.set_title("Zonal-mean zonal flow")
+
+        filename = joinpath(snap_dir, @sprintf("%015.0f.png", m.clock))
+        savefig(filename, bbox_inches="tight", pad_inches=0)
+        close(fig)
+    end
+end
+
+
+
+# =============================================================================
+# Zonal Flow Hovmöller Tracker
+# =============================================================================
+mutable struct ZonalFlowTracker <: BaseDiagnostic
+    frequency::Float64
+    t_history::Vector{Float64}
+    u_zm_history::Vector{Matrix{Float64}} # Stores an (Ny, Nz) matrix per time step
+end
+
+ZonalFlowTracker(freq) = ZonalFlowTracker(freq, Float64[], Matrix{Float64}[])
+
+function compute!(diag::ZonalFlowTracker, m::QGModel)
+    if should_update(diag.frequency, m.clock, m.dt)
+        # Ensure the streamfunction (p) is synced with the current PV (q)
+        invert_pv!(m, m.q)
+
+        # Calculate u in spectral space using a scratch buffer (Axp)
+        # to prevent overwriting live state data during the FFT
+        @. m.Axp = -1im * m.l * m.p
+        mul!(m.u_phys, m.plan_i, m.Axp)
+
+        # Average along the zonal (x) direction (Dimension 1)
+        # Drop the singleton dimension to yield a 2D array: (Ny, Nz)
+        u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
+
+        push!(diag.t_history, m.clock)
+        push!(diag.u_zm_history, u_zm)
+    end
+end
+
+
+# =============================================================================
 # Phase Speed Tracker (Energy-Weighted Cross-Spectral Method)
 # =============================================================================
 mutable struct PhaseSpeedTracker{P} <: BaseDiagnostic
@@ -898,10 +1114,19 @@ function compute!(diag::PhaseSpeedTracker, m::QGModel)
     nk = size(m.p, 1)
     nl = size(m.p, 2)
     n_phys = m.n
-    z_sheets = [0.0, -m.H[1], -m.H[1]-m.H[2], -sum(m.H[1:3])]
+    
+    # 1. Setup Z-sheets dynamically based on Nz
+    z_sheets = zeros(Float64, m.nz)
+    for i in 2:m.nz
+        z_sheets[i] = z_sheets[i-1] - m.H[i-1]
+    end
 
     for (i, zt) in enumerate(diag.z_targets)
-        layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        if m.nz == 4
+            layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        elseif m.nz == 3
+            layer = zt >= z_sheets[2] ? 1 : 2
+        end
 
         # 1. Build physical streamfunction at target depth
         for l in 1:nl, k in 1:nk
@@ -1157,8 +1382,6 @@ function save_diagnostic!(diag::EffectiveDiffusivityTracker, save_dir::String)
         println("Saved EffectiveDiffusivityTracker to: ", keff_file)
     end
 end
-
-
 
 
 
