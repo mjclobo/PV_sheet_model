@@ -1,10 +1,12 @@
 # diagnostics.jl
+if !@isdefined(src_dir)
+    global src_dir = joinpath(@__DIR__, "")
+end
 include(src_dir * "core.jl")
 include(src_dir * "linear_stability.jl")
 
 using StaticArrays
 using JLD2
-using PyPlot
 
 # =============================================================================
 # 1. Diagnostic Framework
@@ -269,10 +271,15 @@ function eval_green(nz, coefs, zt, zp, layer_zp, m_vec, z_sheets, H_total)
     return G_val, dG_dz
 end
 
-function compute!(diag::UnifiedQGBudgets, m::QGModel)
-    if !should_update(diag.frequency, m.clock, m.dt) return end
-    invert_pv!(m, m.q)
-    
+"""
+    omega_spectra(m, z_targets, n_quad)
+
+Vertical velocity w and dw/dz (spectral, shape (nk, nl, n_targets)) at the target depths,
+from the omega equation solved with Green's functions (3 or 4 sheets) plus the WKB
+topographic boundary term. Requires m.p to be current (call invert_pv!(m, m.q) first).
+Returns (w_spec, dwdz_spec, z_sheets, H_tot). Shared by UnifiedQGBudgets and EddyFluxTracker.
+"""
+function omega_spectra(m::QGModel, z_targets::Vector{Float64}, n_quad::Int)
     # 1. Setup Z-sheets dynamically based on Nz
     z_sheets = zeros(Float64, m.nz)
     for i in 2:m.nz
@@ -283,27 +290,31 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
     # 2. Setup Quadrature Nodes
     z_primes = Float64[]; weights = Float64[]; layer_ids = Int[]
     for l in 1:m.nz-1
-        nodes = range(z_sheets[l+1], stop=z_sheets[l], length=diag.n_quad)
+        nodes = range(z_sheets[l+1], stop=z_sheets[l], length=n_quad)
         dw = step(nodes)
-        w_layer = fill(dw, diag.n_quad)
+        w_layer = fill(dw, n_quad)
         w_layer[1] *= 0.5; w_layer[end] *= 0.5
         
         append!(z_primes, nodes)
         append!(weights, w_layer)
-        append!(layer_ids, fill(l-1, diag.n_quad))
+        append!(layer_ids, fill(l-1, n_quad))
     end
     
     nk = div(m.n, 2) + 1
     nl = m.n
     
     # 3. Allocate spectrum containers for w (nk, nl, n_targets)
-    w_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
-    dwdz_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
+    w_spec = zeros(ComplexF64, nk, nl, length(z_targets))
+    dwdz_spec = zeros(ComplexF64, nk, nl, length(z_targets))
     
     # 4. CONVOLUTION INTEGRAL
     for (idx, zp) in enumerate(z_primes)
         l_zp = layer_ids[idx]
         w_zp = weights[idx]
+
+        # The c2r transforms below destroy their input, and the packing loop skips kh == 0,
+        # so the (k=0,l=0) entries would carry stale values from the previous iteration.
+        for buf in (m.Axp, m.Ayp, m.Bxp, m.Byp, m.k1, m.k2); fill!(buf, 0.0); end
         
         for l in 1:nl, k in 1:nk
             if m.kh[k, l, 1] == 0.0 continue end
@@ -366,7 +377,7 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
             d2_val = m.nz >= 3 ? m.H[2] : 0.0
             coefs = solve_green(m.nz, l_zp, zp, m_vec, z_sheets, d2_val, H_tot, m.f)
             
-            for (i, zt) in enumerate(diag.z_targets)
+            for (i, zt) in enumerate(z_targets)
                 G_val, dG_dz = eval_green(m.nz, coefs, zt, zp, l_zp, m_vec, z_sheets, H_tot)
                 w_spec[k, l, i] += G_val * forcing * w_zp
                 dwdz_spec[k, l, i] += dG_dz * forcing * w_zp
@@ -388,8 +399,8 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
     mul!(m.u_phys, m.plan_i, m.Axp); u_bot = m.u_phys[:, :, 1]
     mul!(m.v_phys, m.plan_i, m.Ayp); v_bot = m.v_phys[:, :, 1]
 
-    sx_val = hasproperty(m, :sx) ? m.sx : 0.0
-    sy_val = hasproperty(m, :sy) ? m.sy : 0.0
+    sx_val = m.sx
+    sy_val = m.sy
     
     @. m.u_phys[:, :, 1] = u_bot * sx_val + v_bot * sy_val
     if m.nz > 1
@@ -397,7 +408,7 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
     end
     mul!(m.qtmp, m.plan_f, m.u_phys)
     
-    for (i, zt) in enumerate(diag.z_targets)
+    for (i, zt) in enumerate(z_targets)
         for l in 1:nl, k in 1:nk
             kh = m.kh[k, l, 1]
             if kh == 0.0 continue end
@@ -430,7 +441,48 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
             dwdz_spec[k, l, i] += m.qtmp[k, l, 1] * d_ratio
         end
     end
+
+    return w_spec, dwdz_spec, z_sheets, H_tot
+end
+
+"""
+    sheet_weights(m, z_sheets, layer, zt, kh, mode)
+
+Weights (r_top, r_bot) that interpolate a field known only on the sheets to depth `zt`
+inside `layer` (between sheet `layer` and `layer+1`): field(zt) = r_top*F[layer] + r_bot*F[layer+1].
+mode = :linear  linear in z (default; the same weights for every wavenumber)
+mode = :sinh    the sinh structure that get_psi_z uses for the streamfunction (depends on kh)
+Both equal (1,0) / (0,1) exactly at the sheets.
+"""
+function sheet_weights(m::QGModel, z_sheets, layer::Int, zt::Float64, kh::Float64, mode::Symbol)
+    Hl = m.H[layer]
+    dz = zt - z_sheets[layer]                      # in [-Hl, 0]
+    if mode === :linear || kh == 0.0
+        return (dz + Hl) / Hl, -dz / Hl
+    else
+        m_eff = kh * m.N[layer] / m.f
+        denom = safesinh(m_eff * Hl)
+        return safesinh(m_eff * (dz + Hl)) / denom, safesinh(-m_eff * dz) / denom
+    end
+end
+
+# Index of the layer (between sheets) that contains depth zt.
+function layer_of_depth(z_sheets, zt)
+    for l in 1:length(z_sheets)-2
+        zt >= z_sheets[l+1] && return l
+    end
+    return length(z_sheets) - 1
+end
+
+
+function compute!(diag::UnifiedQGBudgets, m::QGModel)
+    if !should_update(diag.frequency, m.clock, m.dt) return end
+    invert_pv!(m, m.q)
     
+    w_spec, dwdz_spec, z_sheets, H_tot = omega_spectra(m, diag.z_targets, diag.n_quad)
+    nk = div(m.n, 2) + 1
+    nl = m.n
+
     # 6. ALLOCATE ALL 14 ENERGY BUDGETS
     w_rms_step = zeros(Float64, length(diag.z_targets))
     
@@ -446,6 +498,9 @@ function compute!(diag::UnifiedQGBudgets, m::QGModel)
         # Greatly simplified thanks to arbitrary m.nz generalized backgrounds in core.jl
         dU_dz = (m.u[layer] - m.u[layer+1]) / m.H[layer]
         dV_dz = (m.v[layer] - m.v[layer+1]) / m.H[layer]
+
+        # k1, k2 were destroyed as FFT inputs above; clear before repacking (loop skips kh == 0)
+        fill!(m.k1, 0.0); fill!(m.k2, 0.0); fill!(m.k3, 0.0)
         
         for l in 1:nl, k in 1:nk
             kh2 = m.kh[k, l, 1]^2
@@ -559,76 +614,6 @@ function compute!(diag::StateSaver, m::QGModel)
 end
 
 # =============================================================================
-# Snapshot Plotter
-# =============================================================================
-mutable struct SnapshotPlotter <: BaseDiagnostic
-    frequency::Float64
-    save_dir::String
-    tracker::CoreStatsTracker
-end
-
-
-function compute!(diag::SnapshotPlotter, m::QGModel)
-    if should_update(diag.frequency, m.clock, m.dt)
-        snap_dir = joinpath(diag.save_dir, "snapshots")
-        if !isdir(snap_dir)
-            mkpath(snap_dir)
-        end
-
-        # FIX: Copy m.q to m.qtmp first so plan_i does not destroy m.q!
-        m.qtmp .= m.q
-        mul!(m.u_phys, m.plan_i, m.qtmp)
-
-        qp = copy(m.u_phys)
-        max_q = maximum(abs.(qp), dims=(1, 2))[1, 1, :]
-
-        fig = figure(figsize=(14, 10), dpi=200)
-
-        # Transpose qp (qp[:, :, i]') so x is horizontal and y is vertical
-        for i in 1:min(4, m.nz)
-            ax = subplot(2, 4, i > 2 ? i+2 : i)
-            ax.imshow(qp[:, :, i]', origin="lower", cmap="bwr",
-                      vmin=-max_q[i], vmax=max_q[i])
-            ax.axis("off")
-            ax.set_title("q$(i) at day: $(round(m.clock/86400))")
-        end
-
-        # EKE Plot
-        ax_eke = subplot(1, 4, 3)
-        if !isempty(diag.tracker.t_history)
-            t_arr = diag.tracker.t_history ./ 86400.0
-            eke_mat = hcat(diag.tracker.eke_history...)'
-            for z in 1:m.nz
-                ax_eke.plot(t_arr, eke_mat[:, z], label="layer $z")
-            end
-        end
-        ax_eke.set_title("EKE")
-
-        # Zonal Flow Plot
-        ax_u = subplot(1, 4, 4)
-        if !isempty(diag.tracker.eke_history)
-            @. m.Axp = -1im * m.l * m.p
-
-            # FIX: Axp is a scratch buffer so it's safe for plan_i
-            mul!(m.u_phys, m.plan_i, m.Axp)
-            u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
-
-            y_coords = 1:m.n
-            for z in 1:m.nz
-                ax_u.plot(u_zm[:, z], y_coords, label="layer $z")
-            end
-        end
-        ax_u.set_title("Zonal-mean zonal flow")
-
-        filename = joinpath(snap_dir, @sprintf("%015.0f.png", m.clock))
-        savefig(filename, bbox_inches="tight", pad_inches=0)
-        close(fig)
-    end
-end
-
-
-
-# =============================================================================
 # Zonal Flow Hovmöller Tracker
 # =============================================================================
 mutable struct ZonalFlowTracker <: BaseDiagnostic
@@ -684,10 +669,12 @@ mutable struct EddyFluxTracker{P} <: BaseDiagnostic
     dc_dy::Array{Float64, 2}     # <-- NEW: Tracer perturbation gradient
     
     plan_rfft_x::P
-    tracer::PassiveTracer        
+    tracer::PassiveTracer
+    sheet_interp::Symbol         # how sheet-only fields (tracer c, PV q) are brought to z_target: :linear or :sinh
 end
 
-function EddyFluxTracker(freq::Float64, z_targets::Vector{Float64}, n::Int, tracer::PassiveTracer; n_quad::Int=12, start_time::Float64=0.0)
+function EddyFluxTracker(freq::Float64, z_targets::Vector{Float64}, n::Int, tracer::PassiveTracer; n_quad::Int=12, start_time::Float64=0.0, sheet_interp::Symbol=:linear)
+    sheet_interp in (:linear, :sinh) || error("sheet_interp must be :linear or :sinh")
     nk = div(n, 2) + 1
     M = length(z_targets)
     
@@ -705,7 +692,7 @@ function EddyFluxTracker(freq::Float64, z_targets::Vector{Float64}, n::Int, trac
     # Using ESTIMATE is faster for startup than MEASURE and perfectly fine for 1D transforms
     plan_rfft_x = plan_rfft(dummy_phys, 1, flags=FFTW.ESTIMATE) 
     
-    return EddyFluxTracker(freq, start_time, 0, z_targets, n_quad, v_zeta, v_b, w_b, v_c, dq_dy, db_dy, dzeta_dy, dc_dy, plan_rfft_x, tracer)
+    return EddyFluxTracker(freq, start_time, 0, z_targets, n_quad, v_zeta, v_b, w_b, v_c, dq_dy, db_dy, dzeta_dy, dc_dy, plan_rfft_x, tracer, sheet_interp)
 end
 
 function compute!(diag::EddyFluxTracker, m::QGModel)
@@ -723,124 +710,18 @@ function compute!(diag::EddyFluxTracker, m::QGModel)
     nk = size(m.p, 1)
     nl = size(m.p, 2)
     n_phys = m.n
-    z_sheets = [0.0, -m.H[1], -m.H[1]-m.H[2], -sum(m.H[1:3])]
-    H_tot = sum(m.H[1:3])
-    
+
     # -------------------------------------------------------------------------
-    # 1. Compute w_spec (omega) for all target depths via Green's function
+    # 1. w (omega) at all target depths: same generalised Green's-function solver
+    #    as UnifiedQGBudgets (3 or 4 sheets), shared via omega_spectra.
     # -------------------------------------------------------------------------
-    w_spec = zeros(ComplexF64, nk, nl, length(diag.z_targets))
-    
-    # Setup Quadrature Nodes
-    z_primes = Float64[]; weights = Float64[]; layer_ids = Int[]
-    for l in 1:3
-        nodes = range(z_sheets[l+1], stop=z_sheets[l], length=diag.n_quad)
-        dw = step(nodes)
-        w_layer = fill(dw, diag.n_quad)
-        w_layer[1] *= 0.5; w_layer[end] *= 0.5
-        
-        append!(z_primes, nodes)
-        append!(weights, w_layer)
-        append!(layer_ids, fill(l-1, diag.n_quad))
-    end
-    
-    # Convolution Integral for Interior Forcing
-    for (idx, zp) in enumerate(z_primes)
-        l_zp = layer_ids[idx]
-        w_zp = weights[idx]
-        
-        for l in 1:nl, k in 1:nk
-            if m.kh[k, l, 1] == 0.0 continue end
-            psi_z, dpsi_dz = get_psi_z(m, m.p, zp, l_zp + 1, k, l)
-            b_z = m.f * dpsi_dz
+    w_spec, _, z_sheets, H_tot = omega_spectra(m, diag.z_targets, diag.n_quad)
 
-            u_spec = -1im * m.l[1, l, 1] * psi_z
-            v_spec =  1im * m.k[k, 1, 1] * psi_z
-
-            m.Axp[k, l, 1] = 1im * m.k[k, 1, 1] * u_spec
-            m.Ayp[k, l, 1] = 1im * m.l[1, l, 1] * u_spec
-            m.Bxp[k, l, 1] = 1im * m.k[k, 1, 1] * v_spec
-            m.Byp[k, l, 1] = 1im * m.l[1, l, 1] * v_spec
-            m.k1[k, l, 1]  = 1im * m.k[k, 1, 1] * b_z
-            m.k2[k, l, 1]  = 1im * m.l[1, l, 1] * b_z
-        end
-        
-        if m.nz > 1
-            m.Axp[:, :, 2:end] .= 0.0; m.Ayp[:, :, 2:end] .= 0.0
-            m.Bxp[:, :, 2:end] .= 0.0; m.Byp[:, :, 2:end] .= 0.0
-            m.k1[:, :, 2:end]  .= 0.0; m.k2[:, :, 2:end]  .= 0.0
-        end
-
-        mul!(m.u_phys, m.plan_i, m.Axp); ux = m.u_phys[:, :, 1]
-        mul!(m.u_phys, m.plan_i, m.Ayp); uy = m.u_phys[:, :, 1]
-        mul!(m.u_phys, m.plan_i, m.Bxp); vx = m.u_phys[:, :, 1]
-        mul!(m.u_phys, m.plan_i, m.Byp); vy = m.u_phys[:, :, 1]
-        mul!(m.u_phys, m.plan_i, m.k1);  bx = m.u_phys[:, :, 1]
-        mul!(m.u_phys, m.plan_i, m.k2);  by = m.u_phys[:, :, 1]
-
-        @. m.v_phys[:, :, 1] = ux * bx + vx * by
-        @. m.v_phys[:, :, 2] = uy * bx + vy * by
-        if m.nz > 2; m.v_phys[:, :, 3:end] .= 0.0; end
-
-        mul!(m.qtmp, m.plan_f, m.v_phys)
-
-        for l in 1:nl, k in 1:nk
-            kh = m.kh[k, l, 1]
-            if kh == 0.0 continue end
-            
-            forcing = -2.0 * (1im * m.k[k, 1, 1] * m.qtmp[k, l, 1] + 1im * m.l[1, l, 1] * m.qtmp[k, l, 2])
-            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
-            
-            coefs = solve_green_6x6(l_zp, zp, m1, m2, m3, z_sheets, z_sheets[2]-z_sheets[3], H_tot, m.f)
-            
-            for (i, zt) in enumerate(diag.z_targets)
-                G_val, _ = eval_green(coefs, zt, zp, l_zp, m1, m2, m3, z_sheets, H_tot)
-                w_spec[k, l, i] += G_val * forcing * w_zp
-            end
-        end
-    end
-    
-    # Boundary Forcing (WKB Topography)
-    for l in 1:nl, k in 1:nk
-        m.Axp[k, l, 1] = -1im * m.l[1, l, 1] * m.p[k, l, m.nz]
-        m.Ayp[k, l, 1] =  1im * m.k[k, 1, 1] * m.p[k, l, m.nz]
-    end
-    if m.nz > 1
-        m.Axp[:, :, 2:end] .= 0.0
-        m.Ayp[:, :, 2:end] .= 0.0
-    end
-    
-    mul!(m.u_phys, m.plan_i, m.Axp); u_bot = m.u_phys[:, :, 1]
-    mul!(m.v_phys, m.plan_i, m.Ayp); v_bot = m.v_phys[:, :, 1]
-
-    sx_val = hasproperty(m, :sx) ? m.sx : 0.0
-    sy_val = hasproperty(m, :sy) ? m.sy : 0.0
-    
-    @. m.u_phys[:, :, 1] = u_bot * sx_val + v_bot * sy_val
-    if m.nz > 1; m.u_phys[:, :, 2:end] .= 0.0; end
-    mul!(m.qtmp, m.plan_f, m.u_phys)
-    
-    for (i, zt) in enumerate(diag.z_targets)
-        for l in 1:nl, k in 1:nk
-            kh = m.kh[k, l, 1]
-            if kh == 0.0 continue end
-            
-            m1 = kh * m.N[1] / m.f; m2 = kh * m.N[2] / m.f; m3 = kh * m.N[3] / m.f
-            decay = zt < z_sheets[3] ? m3 * (zt + H_tot) : (zt < z_sheets[2] ? m3*m.H[3] + m2*(zt - z_sheets[3]) : m3*m.H[3] + m2*m.H[2] + m1*(zt - z_sheets[2]))
-            total_decay = m3*m.H[3] + m2*m.H[2] + m1*m.H[1]
-            
-            ratio = total_decay < 20.0 ? safesinh(total_decay - decay) / safesinh(total_decay) : exp(-decay)
-            if m1 == 0.0 ratio = -zt / H_tot end
-            
-            w_spec[k, l, i] += m.qtmp[k, l, 1] * ratio
-        end
-    end
-    
     # -------------------------------------------------------------------------
     # 2. Build Spectra components and transform
     # -------------------------------------------------------------------------
     for (i, zt) in enumerate(diag.z_targets)
-        layer = zt >= z_sheets[2] ? 1 : (zt >= z_sheets[3] ? 2 : 3)
+        layer = layer_of_depth(z_sheets, zt)
         
         # --- A. 1D Co-Spectra Fluxes ---
         for l in 1:nl, k in 1:nk
@@ -868,8 +749,10 @@ function compute!(diag::EddyFluxTracker, m::QGModel)
         mul!(m.Ay_phys, m.plan_i, m.Byp); w_phys = m.Ay_phys[:, :, 1]
         
         # Grab Tracer Concentration & transform
+        # The tracer lives on the sheets: bring it to the same depth zt as psi, b, zeta and w.
         for l in 1:nl, k in 1:nk
-            m.qtmp[k, l, 1] = diag.tracer.c[k, l, layer]
+            r_top, r_bot = sheet_weights(m, z_sheets, layer, zt, m.kh[k, l, 1], diag.sheet_interp)
+            m.qtmp[k, l, 1] = r_top * diag.tracer.c[k, l, layer] + r_bot * diag.tracer.c[k, l, layer+1]
         end
         if m.nz > 1; m.qtmp[:, :, 2:end] .= 0.0; end
         mul!(m.Bx_phys, m.plan_i, m.qtmp); c_phys = m.Bx_phys[:, :, 1]
@@ -905,8 +788,12 @@ function compute!(diag::EddyFluxTracker, m::QGModel)
             
             m.Axp[1, l, 1] = il * (-m.kh[1, l, 1]^2 * psi_z)  # dzeta_dy
             m.Ayp[1, l, 1] = il * (m.f * dpsi_dz)             # db_dy
-            m.Bxp[1, l, 1] = il * m.q[1, l, layer]            # dq_dy
-            m.Byp[1, l, 1] = il * diag.tracer.c[1, l, layer]  # <-- NEW: dc_dy (perturbation gradient)
+            # q and c live on the sheets: evaluate at the same depth zt as the other fields.
+            # (In the sheet model PV is exactly zero strictly between sheets, so dq_dy there is an
+            # interpolation convention; it is exact when zt is a sheet depth.)
+            r_top, r_bot = sheet_weights(m, z_sheets, layer, zt, m.kh[1, l, 1], diag.sheet_interp)
+            m.Bxp[1, l, 1] = il * (r_top * m.q[1, l, layer] + r_bot * m.q[1, l, layer+1])                       # dq_dy
+            m.Byp[1, l, 1] = il * (r_top * diag.tracer.c[1, l, layer] + r_bot * diag.tracer.c[1, l, layer+1])  # dc_dy
         end
         
         mul!(m.u_phys, m.plan_i, m.Axp)
@@ -940,130 +827,6 @@ function get_running_means(diag::EddyFluxTracker)
         "dc_dy" => diag.dc_dy ./ diag.n_samples, # <-- NEW
         "z_targets" => diag.z_targets
     )
-end
-
-
-# =============================================================================
-# State Saver (Episodic Checkpointing)
-# =============================================================================
-mutable struct StateSaver <: BaseDiagnostic
-    frequency::Float64
-    save_dir::String
-end
-
-function compute!(diag::StateSaver, m::QGModel)
-    if should_update(diag.frequency, m.clock, m.dt)
-        data_dir = joinpath(diag.save_dir, "data")
-        if !isdir(data_dir)
-            mkpath(data_dir)
-        end
-        
-        filepath = joinpath(data_dir, @sprintf("%015.0f.jld2", m.clock))
-        
-        q_state = m.q
-        clock_state = m.clock
-        @save filepath q=q_state clock=clock_state
-        println("Saved checkpoint to: ", filepath)
-    end
-end
-
-# =============================================================================
-# Snapshot Plotter
-# =============================================================================
-mutable struct SnapshotPlotter <: BaseDiagnostic
-    frequency::Float64
-    save_dir::String
-    tracker::CoreStatsTracker
-end
-
-function compute!(diag::SnapshotPlotter, m::QGModel)
-    if should_update(diag.frequency, m.clock, m.dt)
-        snap_dir = joinpath(diag.save_dir, "snapshots")
-        if !isdir(snap_dir)
-            mkpath(snap_dir)
-        end
-
-        # FIX: Copy m.q to m.qtmp first so plan_i does not destroy m.q!
-        m.qtmp .= m.q
-        mul!(m.u_phys, m.plan_i, m.qtmp)
-
-        qp = copy(m.u_phys)
-        max_q = maximum(abs.(qp), dims=(1, 2))[1, 1, :]
-
-        fig = figure(figsize=(14, 10), dpi=200)
-
-        # Transpose qp (qp[:, :, i]') so x is horizontal and y is vertical
-        for i in 1:min(4, m.nz)
-            ax = subplot(2, 4, i > 2 ? i+2 : i)
-            ax.imshow(qp[:, :, i]', origin="lower", cmap="bwr",
-                      vmin=-max_q[i], vmax=max_q[i])
-            ax.axis("off")
-            ax.set_title("q$(i) at day: $(round(m.clock/86400))")
-        end
-
-        # EKE Plot
-        ax_eke = subplot(1, 4, 3)
-        if !isempty(diag.tracker.t_history)
-            t_arr = diag.tracker.t_history ./ 86400.0
-            eke_mat = hcat(diag.tracker.eke_history...)'
-            for z in 1:m.nz
-                ax_eke.plot(t_arr, eke_mat[:, z], label="layer $z")
-            end
-        end
-        ax_eke.set_title("EKE")
-
-        # Zonal Flow Plot
-        ax_u = subplot(1, 4, 4)
-        if !isempty(diag.tracker.eke_history)
-            @. m.Axp = -1im * m.l * m.p
-
-            # FIX: Axp is a scratch buffer so it's safe for plan_i
-            mul!(m.u_phys, m.plan_i, m.Axp)
-            u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
-
-            y_coords = 1:m.n
-            for z in 1:m.nz
-                ax_u.plot(u_zm[:, z], y_coords, label="layer $z")
-            end
-        end
-        ax_u.set_title("Zonal-mean zonal flow")
-
-        filename = joinpath(snap_dir, @sprintf("%015.0f.png", m.clock))
-        savefig(filename, bbox_inches="tight", pad_inches=0)
-        close(fig)
-    end
-end
-
-
-
-# =============================================================================
-# Zonal Flow Hovmöller Tracker
-# =============================================================================
-mutable struct ZonalFlowTracker <: BaseDiagnostic
-    frequency::Float64
-    t_history::Vector{Float64}
-    u_zm_history::Vector{Matrix{Float64}} # Stores an (Ny, Nz) matrix per time step
-end
-
-ZonalFlowTracker(freq) = ZonalFlowTracker(freq, Float64[], Matrix{Float64}[])
-
-function compute!(diag::ZonalFlowTracker, m::QGModel)
-    if should_update(diag.frequency, m.clock, m.dt)
-        # Ensure the streamfunction (p) is synced with the current PV (q)
-        invert_pv!(m, m.q)
-
-        # Calculate u in spectral space using a scratch buffer (Axp)
-        # to prevent overwriting live state data during the FFT
-        @. m.Axp = -1im * m.l * m.p
-        mul!(m.u_phys, m.plan_i, m.Axp)
-
-        # Average along the zonal (x) direction (Dimension 1)
-        # Drop the singleton dimension to yield a 2D array: (Ny, Nz)
-        u_zm = dropdims(sum(m.u_phys, dims=1) ./ m.n, dims=1)
-
-        push!(diag.t_history, m.clock)
-        push!(diag.u_zm_history, u_zm)
-    end
 end
 
 
@@ -1228,8 +991,10 @@ function compute!(diag::EffectiveDiffusivityTracker, m::QGModel)
     ny = m.n
     dy = diag.L / ny
 
-    # Create the background physical y-grid to add the mean gradient
-    y_grid = [diag.L * (j - 1) / ny for i in 1:nx, j in 1:ny]
+    # Background tracer C0(y) = integral of Gamma(y) from 0 to y (trapezoid rule, second order;
+    # equals Gamma*y for uniform Gamma). Gamma(y) varies along y (dimension 2), as in tracer_rhs!.
+    Γ_row  = reshape(diag.tracer.Γ, 1, :)
+    C0_row = reshape(dy .* (cumsum(diag.tracer.Γ) .- 0.5 .* (diag.tracer.Γ .+ diag.tracer.Γ[1])), 1, :)
 
     for z in 1:m.nz
         # 1. Compute exact spectral gradients of the perturbation
@@ -1247,10 +1012,10 @@ function compute!(diag::EffectiveDiffusivityTracker, m::QGModel)
 
         # 2. Add the background gradient to get TOTAL tracer fields
         # Total C = c' + Γ * y
-        C_tot = c_phys .+ (diag.tracer.Γ .* y_grid)
+        C_tot = c_phys .+ C0_row
 
         # |∇C|² = (∂c'/∂x)² + (∂c'/∂y + Γ)²
-        grad_C_sq = m.Ax_phys[:, :, 1].^2 .+ (m.Ay_phys[:, :, 1] .+ diag.tracer.Γ).^2
+        grad_C_sq = m.Ax_phys[:, :, 1].^2 .+ (m.Ay_phys[:, :, 1] .+ Γ_row).^2
 
         # 3. Flatten and Sort (Map to Equivalent Latitude)
         C_flat = vec(C_tot)
@@ -1383,13 +1148,11 @@ function save_diagnostic!(diag::EffectiveDiffusivityTracker, save_dir::String)
     end
 end
 
-
-
-
-
-
-
-
-
-
-
+# =============================================================================
+# Optional plotting diagnostic
+# =============================================================================
+# SnapshotPlotter needs PyPlot. It is included only when PyPlot is installed, so the model and
+# every other diagnostic have no plotting dependency (e.g. on a GPU node without Python).
+if Base.find_package("PyPlot") !== nothing
+    include(src_dir * "snapshot_plotter.jl")
+end
