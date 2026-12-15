@@ -381,6 +381,9 @@ _tracer_stage!(::Nothing, m::QGModel, stage::Int) = nothing
 _tracer_stage!(t::PassiveTracer, m::QGModel, stage::Int) = tracer_stage!(t, m, stage)
 _tracer_update!(::Nothing, m::QGModel) = nothing
 _tracer_update!(t::PassiveTracer, m::QGModel) = tracer_update!(t, m)
+# several tracers at once (e.g. full-flow and eddy-only): pass a Tuple of PassiveTracers
+_tracer_stage!(t::Tuple, m::QGModel, stage::Int) = foreach(x -> _tracer_stage!(x, m, stage), t)
+_tracer_update!(t::Tuple, m::QGModel) = foreach(x -> _tracer_update!(x, m), t)
 
 timestep!(m::QGModel) = timestep!(m, nothing)
 

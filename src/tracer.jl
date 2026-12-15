@@ -16,9 +16,12 @@ mutable struct PassiveTracer{C, T, V}
     k4::C
     κ::Float64
     Γ::V                  # Vector (length N) to support Γ(y); lives on the same device as the model
+    mean_flow::Bool       # true: advected by the full flow (zonal-mean jets + background u_bg + eddies)
+                          # false: advected by the eddy flow only (kx != 0 part of psi, no u_bg): the
+                          #        "U = 0" tracer used for K_{U=0} (Ferrari & Nikurashin 2010)
 end
 
-function init_tracer(m::QGModel; κ::Float64 = 10.0, Γ::Union{Real, AbstractVector{<:Real}} = 1.0)
+function init_tracer(m::QGModel; κ::Float64 = 10.0, Γ::Union{Real, AbstractVector{<:Real}} = 1.0, mean_flow::Bool = true)
     zeros_like(x) = fill!(similar(x), 0)
 
     c      = zeros_like(m.q)
@@ -36,7 +39,7 @@ function init_tracer(m::QGModel; κ::Float64 = 10.0, Γ::Union{Real, AbstractVec
     gamma_vec = similar(m.u, Float64, m.n)
     copyto!(gamma_vec, gamma_host)
 
-    return PassiveTracer(c, c_phys, c_tmp, k1, k2, k3, k4, κ, gamma_vec)
+    return PassiveTracer(c, c_phys, c_tmp, k1, k2, k3, k4, κ, gamma_vec, mean_flow)
 end
 
 """
@@ -62,13 +65,18 @@ function tracer_rhs!(tracer::PassiveTracer, m::QGModel,
     mul!(m.Ay_phys, m.plan_i, m.Ayp)
 
     # 2. Get physical velocities from streamfunction
-    @. m.Axp = -1im * m.l * m.p
+    if tracer.mean_flow
+        @. m.Axp = -1im * m.l * m.p
+    else
+        # eddy-only tracer: drop the kx = 0 (zonal-mean jet) part of u; v has no kx = 0 part anyway
+        @. m.Axp = -1im * m.l * m.p * (abs(m.k) > 0)
+    end
     @. m.Ayp =  1im * m.k * m.p
     mul!(m.u_phys, m.plan_i, m.Axp)
     mul!(m.v_phys, m.plan_i, m.Ayp)
 
     # Add mean zonal flow (m.u, a device vector) to u_eddy for total advection
-    m.u_phys .+= reshape(m.u, 1, 1, m.nz)
+    tracer.mean_flow && (m.u_phys .+= reshape(m.u, 1, 1, m.nz))
 
     # 3. Compute total advection in physical space
     # Total Advection = u_tot * ∂c'/∂x + v_eddy * (∂c'/∂y + Γ(y))
